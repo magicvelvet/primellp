@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "Git branch, tag, or commit SHA to build (leave blank for checked-out ref)"
+        description: "Git branch, tag, or commit SHA to build (leave blank for selected branch/commit)"
         required: false
         default: ""
         type: string
@@ -30,28 +30,62 @@ on:
         type: string
 
 jobs:
-  build:
+  prepare:
     runs-on: windows-2022
-    if: ${{ inputs.targets == 'all' || inputs.targets == matrix.arch }}
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - id: set-matrix
+        shell: pwsh
+        run: |
+          $selected = "${{ inputs.targets }}"
+          if ($selected -eq "all") {
+            $archs = @("x86", "x64", "ARM64")
+          } else {
+            $archs = @($selected)
+          }
+
+          $entries = foreach ($arch in $archs) {
+            switch ($arch) {
+              "x86" {
+                @{
+                  arch = "x86"
+                  cmake_arch = "Win32"
+                  vcpkg_triplet = "x86-windows-static"
+                }
+              }
+              "x64" {
+                @{
+                  arch = "x64"
+                  cmake_arch = "x64"
+                  vcpkg_triplet = "x64-windows-static"
+                }
+              }
+              "ARM64" {
+                @{
+                  arch = "ARM64"
+                  cmake_arch = "ARM64"
+                  vcpkg_triplet = "arm64-windows-static"
+                }
+              }
+            }
+          }
+
+          $matrix = @{ include = @($entries) } | ConvertTo-Json -Depth 10 -Compress
+          "matrix=$matrix" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+  build:
+    needs: prepare
+    runs-on: windows-2022
     strategy:
       fail-fast: false
-      matrix:
-        arch: [x86, x64, ARM64]
-        include:
-          - arch: x86
-            vs_arch: Win32
-            vcpkg_triplet: x86-windows-static
-          - arch: x64
-            vs_arch: x64
-            vcpkg_triplet: x64-windows-static
-          - arch: ARM64
-            vs_arch: ARM64
-            vcpkg_triplet: arm64-windows-static
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 1
 
       - name: Checkout libphonenumber
         uses: actions/checkout@v4
@@ -59,13 +93,9 @@ jobs:
           repository: google/libphonenumber
           ref: ${{ inputs.libphonenumber_ref }}
           path: external/libphonenumber
+          fetch-depth: 1
 
-      - name: Setup MSVC Developer Command Prompt
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: ${{ matrix.vs_arch }}
-
-      - name: Install static C++ dependencies via vcpkg
+      - name: Install static dependencies via vcpkg
         shell: pwsh
         run: |
           $vcpkgRoot = "$env:VCPKG_INSTALLATION_ROOT"
@@ -73,69 +103,58 @@ jobs:
             $vcpkgRoot = "C:\vcpkg"
             git clone https://github.com/microsoft/vcpkg.git $vcpkgRoot
             & "$vcpkgRoot\bootstrap-vcpkg.bat" -disableMetrics
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-          Write-Output "VCPKG_ROOT=$vcpkgRoot" >> $env:GITHUB_ENV
 
-          # Static triplet links dependencies directly into libphonenumber.dll
           & "$vcpkgRoot\vcpkg.exe" install `
-            "protobuf:${{ matrix.vcpkg_triplet }}" `
-            "icu:${{ matrix.vcpkg_triplet }}" `
-            "gtest:${{ matrix.vcpkg_triplet }}" `
+            "protobuf:$($env:VCPKG_TRIPLET)" `
+            "icu:$($env:VCPKG_TRIPLET)" `
             --recurse
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Configure and build libphonenumber shared library
+          "VCPKG_ROOT=$vcpkgRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
+        env:
+          VCPKG_TRIPLET: ${{ matrix.vcpkg_triplet }}
+
+      - name: Configure CMake (${{ matrix.arch }})
         shell: pwsh
         run: |
-          $srcDir = "$PWD\external\libphonenumber\cpp"
-          $buildDir = "$PWD\build\${{ matrix.arch }}"
-          $stageDir = "$PWD\stage\${{ matrix.arch }}"
+          $srcDir = "$($env:GITHUB_WORKSPACE)\external\libphonenumber\cpp"
+          $buildDir = "$($env:GITHUB_WORKSPACE)\build-$($env:TARGET_ARCH)"
+          $installDir = "$($env:GITHUB_WORKSPACE)\install-$($env:TARGET_ARCH)"
 
-          # Adjust CMake cache flags below if your pinned libphonenumber version
-          # uses slightly different option names (e.g. for Abseil or ICU).
           cmake -S $srcDir -B $buildDir `
-            -A ${{ matrix.vs_arch }} `
-            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake" `
-            -DVCPKG_TARGET_TRIPLET="${{ matrix.vcpkg_triplet }}" `
+            -G "Visual Studio 17 2022" `
+            -A "$($env:CMAKE_ARCH)" `
+            -DCMAKE_INSTALL_PREFIX=$installDir `
+            -DCMAKE_TOOLCHAIN_FILE="$($env:VCPKG_ROOT)\scripts\buildsystems\vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET="$($env:VCPKG_TRIPLET)" `
             -DBUILD_SHARED_LIBS=ON `
-            -DCMAKE_WINDOWS_EXPORT_ALL_SYMBOLS=ON `
-            -DCMAKE_INSTALL_PREFIX="$stageDir"
+            -DCMAKE_WINDOWS_EXPORT_ALL_SYMBOLS=ON
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          CMAKE_ARCH: ${{ matrix.cmake_arch }}
+          VCPKG_TRIPLET: ${{ matrix.vcpkg_triplet }}
 
-          foreach ($cfg in ("${{ inputs.configurations }}" -split ";")) {
-            $trimmed = $cfg.Trim()
-            if (-not [string]::IsNullOrWhiteSpace($trimmed)) {
-              cmake --build $buildDir --config $trimmed --parallel
-              cmake --install $buildDir --config $trimmed
-            }
-          }
-
-      - name: Collect headers, DLLs, import libs, and runtime dependencies
+      - name: Build and Install (${{ matrix.arch }})
         shell: pwsh
         run: |
-          $stageDir = "$PWD\stage\${{ matrix.arch }}"
-          $packDir = "$PWD\pack\libphonenumber-windows-${{ matrix.arch }}"
-          New-Item -ItemType Directory -Force -Path "$packDir\include", "$packDir\bin", "$packDir\lib" | Out-Null
+          $buildDir = "$($env:GITHUB_WORKSPACE)\build-$($env:TARGET_ARCH)"
+          $configs = "${{ inputs.configurations }}".Split(";", [System.StringSplitOptions]::RemoveEmptyEntries)
 
-          if (Test-Path "$stageDir\include") {
-            Copy-Item -Path "$stageDir\include\*" -Destination "$packDir\include" -Recurse -Force
+          foreach ($cfg in $configs) {
+            $trimmed = $cfg.Trim()
+            Write-Host "Building configuration: $trimmed"
+            cmake --build $buildDir --config $trimmed --target install --parallel
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
 
-          Get-ChildItem -Path $stageDir -Recurse -Filter "*.dll" | ForEach-Object {
-            Copy-Item -Path $_.FullName -Destination "$packDir\bin" -Force
-          }
-
-          Get-ChildItem -Path $stageDir -Recurse -Filter "*.lib" | ForEach-Object {
-            Copy-Item -Path $_.FullName -Destination "$packDir\lib" -Force
-          }
-
-          # Dumpbin shows any remaining external DLL dependencies of built DLLs
-          Get-ChildItem -Path "$packDir\bin" -Filter "*.dll" | ForEach-Object {
-            Write-Host "=== Dependencies for $($_.Name) ==="
-            dumpbin /DEPENDENTS $_.FullName
-          }
-
-      - name: Upload Windows artifact (${{ matrix.arch }})
+      - name: Upload Artifacts (${{ matrix.arch }})
         uses: actions/upload-artifact@v4
         with:
-          name: libphonenumber-windows-${{ matrix.arch }}
-          path: pack/libphonenumber-windows-${{ matrix.arch }}/
+          name: libphonenumber-win-${{ matrix.arch }}-${{ inputs.configurations }}
+          path: install-${{ matrix.arch }}/
           if-no-files-found: error
