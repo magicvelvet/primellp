@@ -30,48 +30,23 @@ on:
         type: string
 
 jobs:
-  prepare:
-    runs-on: windows-2022
-    outputs:
-      matrix: ${{ steps.set_matrix.outputs.matrix }}
-    steps:
-      - name: Compute target architecture matrix
-        id: set_matrix
-        shell: pwsh
-        run: |
-          $target = "${{ inputs.targets }}"
-          switch ($target) {
-            "all"   { $archs = @("x86", "x64", "ARM64") }
-            "x86"   { $archs = @("x86") }
-            "x64"   { $archs = @("x64") }
-            "ARM64" { $archs = @("ARM64") }
-            default { throw "Unsupported target: $target" }
-          }
-
-          $entries = @()
-          foreach ($arch in $archs) {
-            switch ($arch) {
-              "x86"   { $vsArch = "Win32"; $vcpkgTriplet = "x86-windows-static" }
-              "x64"   { $vsArch = "x64";   $vcpkgTriplet = "x64-windows-static" }
-              "ARM64" { $vsArch = "ARM64"; $vcpkgTriplet = "arm64-windows-static" }
-            }
-            $entries += @{
-              arch = $arch
-              vs_arch = $vsArch
-              vcpkg_triplet = $vcpkgTriplet
-            }
-          }
-
-          $json = $entries | ConvertTo-Json -Compress
-          Write-Output "matrix=$json" >> $env:GITHUB_OUTPUT
-
   build:
-    needs: prepare
     runs-on: windows-2022
+    if: ${{ inputs.targets == 'all' || inputs.targets == matrix.arch }}
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJson(needs.prepare.outputs.matrix) }}
+        arch: [x86, x64, ARM64]
+        include:
+          - arch: x86
+            vs_arch: Win32
+            vcpkg_triplet: x86-windows-static
+          - arch: x64
+            vs_arch: x64
+            vcpkg_triplet: x64-windows-static
+          - arch: ARM64
+            vs_arch: ARM64
+            vcpkg_triplet: arm64-windows-static
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -160,7 +135,6 @@ jobs:
 
       - name: Upload Windows artifact (${{ matrix.arch }})
         uses: actions/upload-artifact@v4
-        
         with:
           name: libphonenumber-windows-${{ matrix.arch }}
           path: pack/libphonenumber-windows-${{ matrix.arch }}/
