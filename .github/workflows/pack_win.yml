@@ -95,7 +95,7 @@ jobs:
           path: external/libphonenumber
           fetch-depth: 1
 
-      - name: Install static dependencies via vcpkg
+      - name: Install static dependencies via vcpkg (without Boost)
         shell: pwsh
         run: |
           $vcpkgRoot = "$env:VCPKG_INSTALLATION_ROOT"
@@ -106,11 +106,19 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
+          $triplet = $env:VCPKG_TRIPLET
           & "$vcpkgRoot\vcpkg.exe" install `
-            "protobuf:$($env:VCPKG_TRIPLET)" `
-            "icu:$($env:VCPKG_TRIPLET)" `
-            --recurse
+            "protobuf:$triplet" `
+            "icu:$triplet" `
+            "gtest:$triplet"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Verify Boost is not in vcpkg installed packages
+          $installedList = & "$vcpkgRoot\vcpkg.exe" list
+          if ($installedList -match "^boost") {
+            Write-Error "Boost was installed by vcpkg! Check dependency resolution."
+            exit 1
+          }
 
           "VCPKG_ROOT=$vcpkgRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
         env:
@@ -129,6 +137,8 @@ jobs:
             -DCMAKE_INSTALL_PREFIX=$installDir `
             -DCMAKE_TOOLCHAIN_FILE="$($env:VCPKG_ROOT)\scripts\buildsystems\vcpkg.cmake" `
             -DVCPKG_TARGET_TRIPLET="$($env:VCPKG_TRIPLET)" `
+            -DUSE_BOOST=OFF `
+            -DUSE_STDMUTEX=ON `
             -DBUILD_SHARED_LIBS=ON `
             -DCMAKE_WINDOWS_EXPORT_ALL_SYMBOLS=ON
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -137,7 +147,7 @@ jobs:
           CMAKE_ARCH: ${{ matrix.cmake_arch }}
           VCPKG_TRIPLET: ${{ matrix.vcpkg_triplet }}
 
-      - name: Build and Install (${{ matrix.arch }})
+      - name: Build, Test, and Install (${{ matrix.arch }})
         shell: pwsh
         run: |
           $buildDir = "$($env:GITHUB_WORKSPACE)\build-$($env:TARGET_ARCH)"
@@ -146,6 +156,14 @@ jobs:
           foreach ($cfg in $configs) {
             $trimmed = $cfg.Trim()
             Write-Host "Building configuration: $trimmed"
+            cmake --build $buildDir --config $trimmed --parallel
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            Write-Host "Running tests for configuration: $trimmed"
+            ctest --test-dir $buildDir -C $trimmed --output-on-failure
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            Write-Host "Installing configuration: $trimmed"
             cmake --build $buildDir --config $trimmed --target install --parallel
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
