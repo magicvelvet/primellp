@@ -120,15 +120,6 @@ jobs:
           }
 
           $tripletDir = "$vcpkgRoot\installed\$triplet"
-          Write-Host "ICU headers check:"
-          Test-Path "$tripletDir\include\unicode"
-
-          Write-Host "ICU release libs in $tripletDir\lib :"
-          Get-ChildItem "$tripletDir\lib" -Filter "*icu*" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
-
-          Write-Host "ICU debug libs in $tripletDir\debug\lib :"
-          Get-ChildItem "$tripletDir\debug\lib" -Filter "*icu*" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
-
           "VCPKG_ROOT=$vcpkgRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
           "VCPKG_INSTALLED_TRIPLET_DIR=$tripletDir" | Out-File -FilePath $env:GITHUB_ENV -Append
         env:
@@ -142,33 +133,29 @@ jobs:
           $installDir = "$($env:GITHUB_WORKSPACE)\install-$($env:TARGET_ARCH)"
           $tripletDir = $env:VCPKG_INSTALLED_TRIPLET_DIR
 
-          $icuI18nLib = Get-ChildItem "$tripletDir\lib" -Filter "*icui18n*" -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
-          if (-not $icuI18nLib) {
-            $icuI18nLib = Get-ChildItem "$tripletDir\lib" -Filter "*icuin*" -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+          if (Test-Path $buildDir) {
+            Remove-Item $buildDir -Recurse -Force
           }
 
-          $cmakeArgs = @(
-            "-S", $srcDir,
-            "-B", $buildDir,
-            "-G", "Visual Studio 17 2022",
-            "-A", $env:CMAKE_ARCH,
-            "-DCMAKE_INSTALL_PREFIX=$installDir",
-            "-DCMAKE_TOOLCHAIN_FILE=$($env:VCPKG_ROOT)\scripts\buildsystems\vcpkg.cmake",
-            "-DVCPKG_TARGET_TRIPLET=$($env:VCPKG_TRIPLET)",
-            "-DICU_ROOT=$tripletDir",
-            "-DICU_INCLUDE_DIR=$tripletDir\include",
-            "-DUSE_BOOST=OFF",
-            "-DUSE_STDMUTEX=ON",
-            "-DBUILD_SHARED_LIBS=ON",
-            "-DCMAKE_WINDOWS_EXPORT_ALL_SYMBOLS=ON"
-          )
+          $icuInRel = "$tripletDir\lib\icuin.lib"
+          $icuInDbg = "$tripletDir\debug\lib\icuind.lib"
+          $icuUcRel = "$tripletDir\lib\icuuc.lib"
+          $icuUcDbg = "$tripletDir\debug\lib\icuucd.lib"
+          $icuDtRel = "$tripletDir\lib\icudt.lib"
+          $icuDtDbg = "$tripletDir\debug\lib\icudtd.lib"
 
-          if ($icuI18nLib) {
-            Write-Host "Using ICU i18n library: $icuI18nLib"
-            $cmakeArgs += "-DICU_I18N_LIBRARY=$icuI18nLib"
-          }
-
-          cmake @cmakeArgs
+          cmake -S $srcDir -B $buildDir `
+            -G "Visual Studio 17 2022" `
+            -A "$($env:CMAKE_ARCH)" `
+            -DCMAKE_INSTALL_PREFIX=$installDir `
+            -DCMAKE_TOOLCHAIN_FILE="$($env:VCPKG_ROOT)\scripts\buildsystems\vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET="$($env:VCPKG_TRIPLET)" `
+            -DCMAKE_PREFIX_PATH="$tripletDir" `
+            -DICU_ROOT="$tripletDir" `
+            -DUSE_BOOST=OFF `
+            -DUSE_STDMUTEX=ON `
+            -DBUILD_SHARED_LIBS=ON `
+            -DCMAKE_WINDOWS_EXPORT_ALL_SYMBOLS=ON
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         env:
           TARGET_ARCH: ${{ matrix.arch }}
