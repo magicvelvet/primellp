@@ -381,12 +381,8 @@ jobs:
             }
 
             $icuCfgSln = Join-Path $icuCfgDir "source\allinone\allinone.sln"
-            $icuCommonVcxproj = Join-Path $icuCfgDir "source\common\common.vcxproj"
-            $icuI18nVcxproj = Join-Path $icuCfgDir "source\i18n\i18n.vcxproj"
-            $icuTargetSln = if ((Test-Path $icuCommonVcxproj) -and (Test-Path $icuI18nVcxproj)) { $icuCfgSln } else { $icuCfgSln }
-
             $msbuildArgs = @(
-              $icuTargetSln,
+              $icuCfgSln,
               "/p:Configuration=$cfg",
               "/p:Platform=$cmakeArch",
               "/p:RuntimeLibrary=$msvcRuntime",
@@ -533,6 +529,18 @@ jobs:
             $commonDefs = "$commonDefs /D_WIN32_WINNT=0x0601 /DWINVER=0x0601"
           }
 
+          # Clear read-only attributes and remove stale generated protobuf files in source tree
+          Get-ChildItem -Path $srcDir -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object {
+            if ($_.Attributes -band [System.IO.FileAttributes]::ReadOnly) {
+              $_.Attributes = $_.Attributes -bxor [System.IO.FileAttributes]::ReadOnly
+            }
+          }
+          $genProtoDir = Join-Path $srcDir "src\phonenumbers"
+          if (Test-Path $genProtoDir) {
+            Get-ChildItem -Path $genProtoDir -Filter "*.pb.*" -File -ErrorAction SilentlyContinue |
+              Remove-Item -Force -ErrorAction SilentlyContinue
+          }
+
           foreach ($rawCfg in $configs) {
             $cfg = $rawCfg.Trim()
             if ([string]::IsNullOrWhiteSpace($cfg)) { continue }
@@ -605,7 +613,7 @@ jobs:
             }
 
             $prevPath = $env:PATH
-            $env:PATH = "$binDir;$libDir;$env:PATH"
+            $env:PATH = "$buildDir\$cfg;$buildDir\bin\$cfg;$binDir;$libDir;$env:PATH"
             try {
               $cmakeArgs = @(
                 "-S", $srcDir,
@@ -639,7 +647,15 @@ jobs:
               cmake @cmakeArgs
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-              Write-Host "Building $arch ($cfg)..."
+              Write-Host "Generating protobuf sources serially via phonenumber target ($arch, $cfg)..."
+              cmake --build $buildDir --config $cfg --target phonenumber --verbose --parallel 1
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+              Write-Host "Building phonenumber-shared ($arch, $cfg)..."
+              cmake --build $buildDir --config $cfg --target phonenumber-shared --verbose --parallel 1
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+              Write-Host "Building remaining targets for $arch ($cfg)..."
               cmake --build $buildDir --config $cfg --verbose --parallel 2
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
