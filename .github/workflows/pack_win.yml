@@ -137,21 +137,22 @@ jobs:
             Remove-Item $buildDir -Recurse -Force
           }
 
-          $icuInRel = "$tripletDir\lib\icuin.lib"
-          $icuInDbg = "$tripletDir\debug\lib\icuind.lib"
-          $icuUcRel = "$tripletDir\lib\icuuc.lib"
-          $icuUcDbg = "$tripletDir\debug\lib\icuucd.lib"
-          $icuDtRel = "$tripletDir\lib\icudt.lib"
-          $icuDtDbg = "$tripletDir\debug\lib\icudtd.lib"
+          $icuIncludeDir = "$tripletDir\include"
+          $icuI18nLib = "$tripletDir\lib\icuin.lib"
+          $icuUcLib = "$tripletDir\lib\icuuc.lib"
 
           cmake -S $srcDir -B $buildDir `
             -G "Visual Studio 17 2022" `
             -A "$($env:CMAKE_ARCH)" `
-            -DCMAKE_INSTALL_PREFIX=$installDir `
+            -DCMAKE_INSTALL_PREFIX="$installDir" `
             -DCMAKE_TOOLCHAIN_FILE="$($env:VCPKG_ROOT)\scripts\buildsystems\vcpkg.cmake" `
             -DVCPKG_TARGET_TRIPLET="$($env:VCPKG_TRIPLET)" `
             -DCMAKE_PREFIX_PATH="$tripletDir" `
             -DICU_ROOT="$tripletDir" `
+            -DICU_I18N_INCLUDE_DIR="$icuIncludeDir" `
+            -DICU_I18N_LIB="$icuI18nLib" `
+            -DICU_UC_INCLUDE_DIR="$icuIncludeDir" `
+            -DICU_UC_LIB="$icuUcLib" `
             -DUSE_BOOST=OFF `
             -DUSE_STDMUTEX=ON `
             -DBUILD_SHARED_LIBS=ON `
