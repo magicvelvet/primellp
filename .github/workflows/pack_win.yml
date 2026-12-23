@@ -120,9 +120,11 @@ jobs:
             exit 1
           }
 
+          $escapedTriplet = [regex]::Escape($triplet)
           foreach ($pkg in @("protobuf", "icu", "gtest", "dirent")) {
-            if (-not ($installedList -match "^${pkg}:$([regex]::Escape($triplet))")) {
-              Write-Error "Expected package '$pkg:$triplet' was not found in vcpkg list."
+            $escapedPkg = [regex]::Escape($pkg)
+            if (-not ($installedList -match "^\s*${escapedPkg}:${escapedTriplet}\b")) {
+              Write-Error "Expected package '$($pkg):$($triplet)' was not found in vcpkg list."
               exit 1
             }
           }
