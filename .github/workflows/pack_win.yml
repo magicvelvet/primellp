@@ -205,6 +205,23 @@ jobs:
           Write-Host "Using MSBuild: $msbuildExe"
           if ($libExe) { Write-Host "Using lib.exe: $libExe" }
 
+          function Remove-ResMembersFromLib {
+            param(
+              [string]$LibPath,
+              [string]$LibTool
+            )
+            if (-not $LibTool -or -not (Test-Path $LibPath)) { return }
+            $members = & $LibTool /NOLOGO /LIST $LibPath 2>$null
+            foreach ($m in $members) {
+              $trimmed = $m.Trim()
+              if ($trimmed -match "\.res$") {
+                Write-Host "Removing $trimmed from $(Split-Path $LibPath -Leaf)..."
+                & $LibTool /NOLOGO "/REMOVE:$trimmed" $LibPath
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              }
+            }
+          }
+
           $srcRoot = "$($env:RUNNER_TEMP)\lpn-src-$arch"
           New-Item -ItemType Directory -Path $srcRoot -Force | Out-Null
 
@@ -399,7 +416,11 @@ jobs:
                 $_.Name -notlike "iotest*" -and
                 $_.Name -notlike "ctestfw*"
               } |
-              Copy-Item -Destination $depsLibDir -Force
+              ForEach-Object {
+                $dest = Join-Path $depsLibDir $_.Name
+                Copy-Item -Path $_.FullName -Destination $dest -Force
+                Remove-ResMembersFromLib -LibPath $dest -LibTool $libExe
+              }
             Get-ChildItem -Path $icuCfgDir -Include "*.dll", "*.exe" -Recurse -ErrorAction SilentlyContinue |
               Copy-Item -Destination $depsBinDir -Force
 
@@ -456,18 +477,11 @@ jobs:
             cmake --build $pbBuild --config $cfg --target install --parallel 2
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-            # Remove version.res from installed static libprotobuf*.lib to prevent LNK1241 under /WHOLEARCHIVE
-            if ($libExe) {
-              $pbLibs = Get-ChildItem -Path $depsLibDir -Filter "libprotobuf*.lib" -ErrorAction SilentlyContinue |
-                Where-Object { $_.Name -notlike "libprotobuf-lite*" }
-              foreach ($pbLib in $pbLibs) {
-                $members = & $libExe /NOLOGO /LIST $pbLib.FullName 2>$null
-                if ($members -match "(^|[\\/])version\.res$") {
-                  Write-Host "Removing version.res from $($pbLib.Name)..."
-                  & $libExe /NOLOGO /REMOVE:version.res $pbLib.FullName
-                  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                }
-              }
+            # Remove *.res from installed static libprotobuf*.lib to prevent LNK1241 under /WHOLEARCHIVE
+            $pbLibs = Get-ChildItem -Path $depsLibDir -Filter "libprotobuf*.lib" -ErrorAction SilentlyContinue |
+              Where-Object { $_.Name -notlike "libprotobuf-lite*" }
+            foreach ($pbLib in $pbLibs) {
+              Remove-ResMembersFromLib -LibPath $pbLib.FullName -LibTool $libExe
             }
 
             # 4. Static GoogleTest
