@@ -465,7 +465,13 @@ jobs:
 
             $wholeArchiveFlags = @()
             $staticLibs = Get-ChildItem -Path $libDir -Filter "*.lib" -ErrorAction SilentlyContinue |
-              Where-Object { $_.Name -notlike "absl_test*" -and $_.Name -notlike "gmock*" -and $_.Name -notlike "gtest*" }
+              Where-Object {
+                $_.Name -notlike "absl_test*" -and
+                $_.Name -notlike "gmock*" -and
+                $_.Name -notlike "gtest*" -and
+                $_.Name -notlike "libprotobuf-lite*" -and
+                $_.Name -notlike "libprotoc*"
+              }
 
             foreach ($lib in $staticLibs) {
               $wholeArchiveFlags += "/WHOLEARCHIVE:$($lib.FullName)"
