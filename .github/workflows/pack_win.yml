@@ -688,7 +688,7 @@ jobs:
               cmake @cmakeArgs
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-              # Ensure executable/test .vcxproj targets include static ICU stubdata lib so icudt74_dat resolves
+              # Ensure executable/test .vcxproj targets prepend stubdata.lib while keeping existing dependencies
               if ($icuStubLib) {
                 $stubLeaf = Split-Path $icuStubLib -Leaf
                 Get-ChildItem -Path $buildDir -Filter "*.vcxproj" | ForEach-Object {
@@ -700,8 +700,13 @@ jobs:
                   $depNodes = $projXml.SelectNodes("//ms:ItemDefinitionGroup/ms:Link/ms:AdditionalDependencies", $projMgr)
                   $projMod = $false
                   foreach ($dn in $depNodes) {
-                    if ($dn.InnerText -match "common\.lib" -and $dn.InnerText -notmatch [regex]::Escape($stubLeaf)) {
-                      $dn.InnerText = "$icuStubLib;%(AdditionalDependencies)"
+                    $cur = $dn.InnerText
+                    if ($cur -match "common\.lib" -and $cur -notmatch [regex]::Escape($stubLeaf)) {
+                      if ($cur -match "%\(AdditionalDependencies\)") {
+                        $dn.InnerText = $cur -replace "%\(AdditionalDependencies\)", "$icuStubLib;%(AdditionalDependencies)"
+                      } else {
+                        $dn.InnerText = "$icuStubLib;$cur"
+                      }
                       $projMod = $true
                     }
                   }
@@ -719,31 +724,8 @@ jobs:
               cmake --build $buildDir --config $cfg --target phonenumber-shared --verbose --parallel 1
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-              # Export phonenumbers@i18n symbols from phonenumber-shared so geocoding-shared can link phonenumber.lib
+              # Ensure geocoding-shared links phonenumber.lib while keeping existing dependencies
               $phoneImplib = Join-Path $buildDir "$cfg\phonenumber.lib"
-              $defFile = Join-Path $buildDir "$cfg\phonenumber_exports.def"
-              if ((Test-Path $phoneImplib) -and (Get-Command "dumpbin" -ErrorAction SilentlyContinue)) {
-                $symLines = & dumpbin /symbols $phoneImplib 2>$null
-                $exportedSyms = [System.Collections.Generic.HashSet[string]]::new()
-                foreach ($line in $symLines) {
-                  if ($line -match "External\s+\|\s+(\S+)") {
-                    $sym = $Matches[1]
-                    if ($sym -match "phonenumbers@i18n" -and $sym -notmatch "^__imp_") {
-                      [void]$exportedSyms.Add($sym)
-                    }
-                  }
-                }
-                if ($exportedSyms.Count -gt 0) {
-                  @("LIBRARY libphonenumber", "EXPORTS") + ($exportedSyms | Sort-Object) | Out-File -FilePath $defFile -Encoding ASCII
-                  Write-Host "Generated $($exportedSyms.Count) exports in $defFile; relinking phonenumber-shared..."
-                  $exportLinkFlags = "$sharedLinkFlags /DEF:`"$defFile`""
-                  cmake $srcDir -B $buildDir -DCMAKE_SHARED_LINKER_FLAGS="$exportLinkFlags" | Out-Null
-                  cmake --build $buildDir --config $cfg --target phonenumber-shared --verbose --parallel 1
-                  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                }
-              }
-
-              # Ensure geocoding-shared links phonenumber.lib
               $geoVcxproj = Join-Path $buildDir "geocoding-shared.vcxproj"
               if ((Test-Path $geoVcxproj) -and (Test-Path $phoneImplib)) {
                 [xml]$geoXml = Get-Content -Path $geoVcxproj
@@ -753,8 +735,16 @@ jobs:
                 $linkNodes = $geoXml.SelectNodes("//ms:ItemDefinitionGroup/ms:Link/ms:AdditionalDependencies", $geoMgr)
                 $geoModified = $false
                 foreach ($ln in $linkNodes) {
-                  if ($ln.InnerText -match "System\.Xml\.XmlElement\.InnerText" -or $ln.InnerText -notmatch "phonenumber\.lib") {
+                  $cur = $ln.InnerText
+                  if ($cur -match "System\.Xml\.XmlElement\.InnerText") {
                     $ln.InnerText = "$phoneImplib;%(AdditionalDependencies)"
+                    $geoModified = $true
+                  } elseif ($cur -notmatch "phonenumber\.lib") {
+                    if ($cur -match "%\(AdditionalDependencies\)") {
+                      $ln.InnerText = $cur -replace "%\(AdditionalDependencies\)", "$phoneImplib;%(AdditionalDependencies)"
+                    } else {
+                      $ln.InnerText = "$phoneImplib;$cur"
+                    }
                     $geoModified = $true
                   }
                 }
