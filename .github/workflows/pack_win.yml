@@ -79,6 +79,7 @@ jobs:
                 @{
                   arch = "x86"
                   cmake_arch = "Win32"
+                  vcpkg_triplet = "x86-windows-static"
                   toolset = ""
                   skip_ctest = "false"
                 }
@@ -87,6 +88,7 @@ jobs:
                 @{
                   arch = "x64"
                   cmake_arch = "x64"
+                  vcpkg_triplet = "x64-windows-static"
                   toolset = ""
                   skip_ctest = "false"
                 }
@@ -95,6 +97,7 @@ jobs:
                 @{
                   arch = "ARM64"
                   cmake_arch = "ARM64"
+                  vcpkg_triplet = "arm64-windows-static"
                   toolset = ""
                   skip_ctest = "true"
                 }
@@ -126,13 +129,14 @@ jobs:
           path: external/libphonenumber
           fetch-depth: 1
 
-      - name: Build Static ICU (MSBuild), Abseil, Protobuf, and GoogleTest (${{ matrix.arch }})
+      - name: Build Static ICU (MSBuild), Abseil, Protobuf, GoogleTest, and dirent (${{ matrix.arch }})
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
           $arch = $env:TARGET_ARCH
           $cmakeArch = $env:CMAKE_ARCH
+          $vcpkgTriplet = $env:VCPKG_TRIPLET
           $toolset = $env:TOOLSET
           $win7Target = $env:WIN7_TARGET
           $configs = "${{ inputs.configurations }}".Split(";", [System.StringSplitOptions]::RemoveEmptyEntries)
@@ -180,6 +184,22 @@ jobs:
 
           $srcRoot = "$($env:RUNNER_TEMP)\lpn-src-$arch"
           New-Item -ItemType Directory -Path $srcRoot -Force | Out-Null
+
+          # Ensure dirent.h is available via vcpkg or direct header download
+          $direntHeader = Join-Path $srcRoot "dirent.h"
+          if (-not (Test-Path $direntHeader)) {
+            $vcpkgRoot = "$env:VCPKG_INSTALLATION_ROOT"
+            if ($vcpkgRoot -and (Test-Path (Join-Path $vcpkgRoot "vcpkg.exe"))) {
+              & (Join-Path $vcpkgRoot "vcpkg.exe") install "dirent:$vcpkgTriplet"
+              $vcpkgDirent = Join-Path $vcpkgRoot "installed\$vcpkgTriplet\include\dirent.h"
+              if (Test-Path $vcpkgDirent) {
+                Copy-Item -Path $vcpkgDirent -Destination $direntHeader -Force
+              }
+            }
+          }
+          if (-not (Test-Path $direntHeader)) {
+            Invoke-WebRequest -Uri "https://raw.githubusercontent.com/tronkko/dirent/master/include/dirent.h" -OutFile $direntHeader
+          }
 
           # Download ICU
           $icuArchive = Join-Path $srcRoot "icu-${{ inputs.icu_tag }}.zip"
@@ -273,6 +293,8 @@ jobs:
             $depsIncDir = Join-Path $depsPrefix "include"
             $depsBinDir = Join-Path $depsPrefix "bin"
             New-Item -ItemType Directory -Path $depsPrefix, $depsLibDir, $depsIncDir, $depsBinDir -Force | Out-Null
+
+            Copy-Item -Path $direntHeader -Destination (Join-Path $depsIncDir "dirent.h") -Force
 
             $crtFlag = if ($cfg -eq "Debug") { "/MDd" } else { "/MD" }
             $msvcRuntime = if ($cfg -eq "Debug") { "MultiThreadedDebugDLL" } else { "MultiThreadedDLL" }
@@ -387,6 +409,7 @@ jobs:
         env:
           TARGET_ARCH: ${{ matrix.arch }}
           CMAKE_ARCH: ${{ matrix.cmake_arch }}
+          VCPKG_TRIPLET: ${{ matrix.vcpkg_triplet }}
           TOOLSET: ${{ matrix.toolset }}
           WIN7_TARGET: ${{ inputs.win7_target }}
 
@@ -426,9 +449,11 @@ jobs:
             $incDir = Join-Path $depsPrefix "include"
             $binDir = Join-Path $depsPrefix "bin"
 
-            if (-not (Test-Path (Join-Path $incDir "gtest\gtest.h"))) {
-              throw "gtest/gtest.h was not found in $incDir after building GoogleTest."
+            if (-not (Test-Path (Join-Path $incDir "dirent.h"))) {
+              throw "dirent.h was not found in $incDir."
             }
+
+            $cAndCxxFlags = "$crtFlag $commonDefs /I`"$incDir`""
 
             $icuI18nLib = Join-Path $libDir "icuin.lib"
             if (-not (Test-Path $icuI18nLib)) { $icuI18nLib = Join-Path $libDir "icuind.lib" }
@@ -478,8 +503,8 @@ jobs:
                 "-DCMAKE_CXX_STANDARD=17",
                 "-DABSL_PROPAGATE_CXX_STD=ON",
                 "-DCMAKE_MSVC_RUNTIME_LIBRARY=$msvcRuntime",
-                "-DCMAKE_C_FLAGS=$crtFlag $commonDefs",
-                "-DCMAKE_CXX_FLAGS=$crtFlag $commonDefs",
+                "-DCMAKE_C_FLAGS=$cAndCxxFlags",
+                "-DCMAKE_CXX_FLAGS=$cAndCxxFlags",
                 "-DCMAKE_SHARED_LINKER_FLAGS=$sharedLinkFlags",
                 "-DBUILD_SHARED_LIBS=ON",
                 "-DBUILD_STATIC_LIBS=OFF",
