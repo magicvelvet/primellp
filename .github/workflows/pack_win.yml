@@ -1,4 +1,4 @@
-cname: Pack for Windows (Static Deps DLL)
+name: Pack for Windows (Static Deps DLL)
 
 on:
   workflow_dispatch:
