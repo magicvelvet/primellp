@@ -123,7 +123,7 @@ jobs:
 
           docker pull "$IMAGE"
 
-            docker run --rm -i \
+          docker run --rm -i \
             -e "CONFIGURATIONS=$CONFIGURATIONS" \
             -e "PROTOBUF_VER=$PROTOBUF_VER" \
             -e "ICU_TAG=$ICU_TAG" \
@@ -166,7 +166,7 @@ jobs:
           DEPS_SRC="/tmp/lpn-deps-src"
           mkdir -p "$DEPS_SRC" "$DEPS_PREFIX"
 
-          # 1. Static ICU with -fPIC and static data packaging
+          # 1. Manually build static ICU with -fPIC and static data packaging
           if [ ! -f "$DEPS_PREFIX/lib/libicuuc.a" ] && [ ! -f "$DEPS_PREFIX/lib64/libicuuc.a" ]; then
             rm -rf "$DEPS_SRC/icu"*
             curl -fsSL "https://github.com/unicode-org/icu/archive/refs/tags/${ICU_TAG}.tar.gz" -o "$DEPS_SRC/icu.tar.gz"
@@ -188,7 +188,7 @@ jobs:
             popd >/dev/null
           fi
 
-          # 2. Static protobuf with -fPIC (no tests)
+          # 2. Manually build static protobuf (no tests) with -fPIC
           PROTOBUF_VER="${PROTOBUF_VER:-3.21.12}"
           PB_TAG="v${PROTOBUF_VER}"
           PB_BARE_VER=""
@@ -252,6 +252,12 @@ jobs:
           ICU_DATA_LIB="$ICU_LIB_DIR/libicudata.a"
           [ -f "$ICU_DATA_LIB" ] || ICU_DATA_LIB="$ICU_LIB_DIR/libicudt.a"
 
+          ABSL_CMAKE_DIR="$(find "$DEPS_PREFIX" -name "abslConfig.cmake" -exec dirname {} \; | head -n 1 || true)"
+          ABSL_EXTRA_ARGS=()
+          if [ -n "$ABSL_CMAKE_DIR" ]; then
+            ABSL_EXTRA_ARGS=(-Dabsl_DIR="$ABSL_CMAKE_DIR")
+          fi
+
           WHOLE_ARCHIVE_FLAGS=""
           ARCHIVE_CANDIDATES=("$ICU_I18N_LIB" "$ICU_UC_LIB" "$ICU_DATA_LIB")
           for lib_dir in "$DEPS_PREFIX/lib" "$DEPS_PREFIX/lib64"; do
@@ -300,9 +306,11 @@ jobs:
               -DCMAKE_CXX_FLAGS="-fPIC" \
               -DCMAKE_C_FLAGS="-fPIC" \
               -DCMAKE_SHARED_LINKER_FLAGS="$SHARED_LINK_EXTRA" \
+              "${ABSL_EXTRA_ARGS[@]}" \
               -DBUILD_SHARED_LIBS=ON \
               -DBUILD_STATIC_LIBS=OFF \
               -DBUILD_TESTING=OFF \
+              -DREGENERATE_METADATA=OFF \
               -DUSE_BOOST=OFF \
               -DUSE_STDMUTEX=ON \
               -DICU_I18N_INCLUDE_DIR="$ICU_INC" \
@@ -316,6 +324,10 @@ jobs:
             if [ -n "$SO_PATH" ]; then
               echo "=== Built shared library: $SO_PATH ==="
               ldd "$SO_PATH" || true
+              echo "=== Sample exported phonenumbers symbols ==="
+              nm -D --defined-only -C "$SO_PATH" | grep -i "phonenumbers" | head -n 30 || true
+              echo "=== Check for leaked protobuf/abseil symbols ==="
+              nm -D --defined-only -C "$SO_PATH" | grep -E "google::protobuf|absl::" | head -n 20 || echo "No protobuf/abseil symbols exported."
             fi
 
             rm -rf "$build_dir"
