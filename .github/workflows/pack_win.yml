@@ -684,6 +684,12 @@ jobs:
               cmake --build $buildDir --config $cfg --target phonenumber-shared --verbose --parallel 1
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+              Write-Host "Building geocoding and geocoding-shared serially ($arch, $cfg)..."
+              cmake --build $buildDir --config $cfg --target geocoding --verbose --parallel 1
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              cmake --build $buildDir --config $cfg --target geocoding-shared --verbose --parallel 1
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
               Write-Host "Building remaining targets for $arch ($cfg)..."
               cmake --build $buildDir --config $cfg --verbose --parallel 2
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
