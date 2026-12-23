@@ -323,7 +323,7 @@ jobs:
             $msvcRuntime = if ($cfg -eq "Debug") { "MultiThreadedDebugDLL" } else { "MultiThreadedDLL" }
             $depCxxFlags = "$crtFlag $commonDefs /EHsc /Zc:__cplusplus /utf-8"
 
-            # 1. Build ICU via MSBuild per configuration (patched to StaticLibrary + U_STATIC_IMPLEMENTATION)
+            # 1. Build ICU core static libraries via MSBuild per configuration
             $icuCfgDir = Join-Path $srcRoot "icu-build-$arch-$cfg"
             if (Test-Path $icuCfgDir) { Remove-Item $icuCfgDir -Recurse -Force }
             Copy-Item -Path $icu4cDir -Destination $icuCfgDir -Recurse -Force
@@ -331,18 +331,7 @@ jobs:
             $icuStaticProjects = @(
               "common.vcxproj",
               "i18n.vcxproj",
-              "stubdata.vcxproj",
-              "toolutil.vcxproj",
-              "makedata.vcxproj",
-              "pkgdata.vcxproj",
-              "genccode.vcxproj",
-              "icupkg.vcxproj",
-              "gennorm2.vcxproj",
-              "gensprep.vcxproj",
-              "genrb.vcxproj",
-              "derb.vcxproj",
-              "genbrk.vcxproj",
-              "gencfu.vcxproj"
+              "stubdata.vcxproj"
             )
 
             Get-ChildItem -Path (Join-Path $icuCfgDir "source") -Filter "*.vcxproj" -Recurse | ForEach-Object {
@@ -384,9 +373,11 @@ jobs:
             $icuCfgSln = Join-Path $icuCfgDir "source\allinone\allinone.sln"
             $msbuildArgs = @(
               $icuCfgSln,
+              "-t:common;i18n;stubdata",
               "/p:Configuration=$cfg",
               "/p:Platform=$cmakeArch",
               "/p:RuntimeLibrary=$msvcRuntime",
+              "/p:BuildProjectReferences=false",
               "/p:AdditionalOptions=$commonDefs /utf-8",
               "/m:2",
               "/v:minimal"
@@ -395,7 +386,7 @@ jobs:
               $msbuildArgs += "/p:PlatformToolset=$toolset"
             }
 
-            Write-Host "Building static ICU via MSBuild ($arch, $cfg, $msvcRuntime)..."
+            Write-Host "Building static ICU (common, i18n, stubdata) via MSBuild ($arch, $cfg, $msvcRuntime)..."
             & $msbuildExe @msbuildArgs
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -688,9 +679,9 @@ jobs:
         env:
           TARGET_ARCH: ${{ matrix.arch }}
           CMAKE_ARCH: ${{ matrix.cmake_arch }}
+          VCPKG_TRIPLET: ${{ matrix.vcpkg_triplet }}
           TOOLSET: ${{ matrix.toolset }}
           WIN7_TARGET: ${{ inputs.win7_target }}
-          SKIP_CTEST: ${{ matrix.skip_ctest }}
 
       - name: Upload Artifacts (${{ matrix.arch }})
         uses: actions/upload-artifact@v4
