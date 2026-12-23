@@ -110,7 +110,8 @@ jobs:
           & "$vcpkgRoot\vcpkg.exe" install `
             "protobuf:$triplet" `
             "icu:$triplet" `
-            "gtest:$triplet"
+            "gtest:$triplet" `
+            "dirent:$triplet"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $installedList = & "$vcpkgRoot\vcpkg.exe" list
@@ -119,7 +120,19 @@ jobs:
             exit 1
           }
 
+          foreach ($pkg in @("protobuf", "icu", "gtest", "dirent")) {
+            if (-not ($installedList -match "^${pkg}:$([regex]::Escape($triplet))")) {
+              Write-Error "Expected package '$pkg:$triplet' was not found in vcpkg list."
+              exit 1
+            }
+          }
+
           $tripletDir = "$vcpkgRoot\installed\$triplet"
+          if (-not (Test-Path "$tripletDir\include\dirent.h")) {
+            Write-Error "Missing dirent.h in '$tripletDir\include'."
+            exit 1
+          }
+
           "VCPKG_ROOT=$vcpkgRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
           "VCPKG_INSTALLED_TRIPLET_DIR=$tripletDir" | Out-File -FilePath $env:GITHUB_ENV -Append
         env:
@@ -147,6 +160,7 @@ jobs:
             -DCMAKE_INSTALL_PREFIX="$installDir" `
             -DCMAKE_TOOLCHAIN_FILE="$($env:VCPKG_ROOT)\scripts\buildsystems\vcpkg.cmake" `
             -DVCPKG_TARGET_TRIPLET="$($env:VCPKG_TRIPLET)" `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY='MultiThreaded$<$<CONFIG:Debug>:Debug>' `
             -DCMAKE_PREFIX_PATH="$tripletDir" `
             -DICU_ROOT="$tripletDir" `
             -DICU_I18N_INCLUDE_DIR="$icuIncludeDir" `
@@ -175,9 +189,13 @@ jobs:
             cmake --build $buildDir --config $trimmed --parallel 2
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-            Write-Host "Running tests for configuration: $trimmed"
-            ctest --test-dir $buildDir -C $trimmed --output-on-failure
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ($env:TARGET_ARCH -eq "ARM64") {
+              Write-Host "Skipping ctest for ARM64 on x64 runner ($env:RUNNER_ARCH)."
+            } else {
+              Write-Host "Running tests for configuration: $trimmed"
+              ctest --test-dir $buildDir -C $trimmed --output-on-failure
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
 
             Write-Host "Installing configuration: $trimmed"
             cmake --build $buildDir --config $trimmed --target install --parallel 2
