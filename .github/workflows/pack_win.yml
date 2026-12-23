@@ -332,6 +332,7 @@ jobs:
               "common.vcxproj",
               "i18n.vcxproj",
               "stubdata.vcxproj",
+              "toolutil.vcxproj",
               "makedata.vcxproj",
               "pkgdata.vcxproj",
               "genccode.vcxproj",
