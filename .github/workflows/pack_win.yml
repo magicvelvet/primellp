@@ -718,8 +718,8 @@ jobs:
                 $linkNodes = $geoXml.SelectNodes("//ms:ItemDefinitionGroup/ms:Link/ms:AdditionalDependencies", $geoMgr)
                 $geoModified = $false
                 foreach ($ln in $linkNodes) {
-                  if ($ln.InnerText -notmatch "phonenumber\.lib") {
-                    $ln.InnerText = "$phoneImplib;%($ln.InnerText)"
+                  if ($ln.InnerText -match "System\.Xml\.XmlElement\.InnerText" -or $ln.InnerText -notmatch "phonenumber\.lib") {
+                    $ln.InnerText = "$phoneImplib;%(AdditionalDependencies)"
                     $geoModified = $true
                   }
                 }
