@@ -279,7 +279,7 @@ jobs:
           }
           $gtestSource = Get-ChildItem -Path $gtestExtractDir -Directory | Select-Object -First 1
 
-          $commonDefs = "/DWIN32_LEAN_AND_MEAN /DNOMINMAX"
+          $commonDefs = "/DWIN32_LEAN_AND_MEAN /DNOMINMAX /DWIN32"
           if ($win7Target -eq "true") {
             $commonDefs = "$commonDefs /D_WIN32_WINNT=0x0601 /DWINVER=0x0601"
           }
@@ -298,6 +298,7 @@ jobs:
 
             $crtFlag = if ($cfg -eq "Debug") { "/MDd" } else { "/MD" }
             $msvcRuntime = if ($cfg -eq "Debug") { "MultiThreadedDebugDLL" } else { "MultiThreadedDLL" }
+            $depCxxFlags = "$crtFlag $commonDefs /EHsc /Zc:__cplusplus"
 
             # 1. Build ICU via MSBuild per configuration
             $icuCfgDir = Join-Path $srcRoot "icu-build-$arch-$cfg"
@@ -342,7 +343,7 @@ jobs:
               "-DABSL_PROPAGATE_CXX_STD=ON",
               "-DCMAKE_MSVC_RUNTIME_LIBRARY=$msvcRuntime",
               "-DCMAKE_C_FLAGS=$crtFlag $commonDefs",
-              "-DCMAKE_CXX_FLAGS=$crtFlag $commonDefs",
+              "-DCMAKE_CXX_FLAGS=$depCxxFlags",
               "-DBUILD_SHARED_LIBS=OFF",
               "-DABSL_BUILD_TESTING=OFF"
             )
@@ -367,7 +368,7 @@ jobs:
               "-DCMAKE_CXX_STANDARD=17",
               "-DCMAKE_MSVC_RUNTIME_LIBRARY=$msvcRuntime",
               "-DCMAKE_C_FLAGS=$crtFlag $commonDefs",
-              "-DCMAKE_CXX_FLAGS=$crtFlag $commonDefs",
+              "-DCMAKE_CXX_FLAGS=$depCxxFlags",
               "-DBUILD_SHARED_LIBS=OFF",
               "-Dprotobuf_BUILD_TESTS=OFF",
               "-Dprotobuf_BUILD_PROTOC_BINARIES=ON",
@@ -394,7 +395,7 @@ jobs:
               "-DCMAKE_MSVC_RUNTIME_LIBRARY=$msvcRuntime",
               "-Dgtest_force_shared_crt=ON",
               "-DCMAKE_C_FLAGS=$crtFlag $commonDefs",
-              "-DCMAKE_CXX_FLAGS=$crtFlag $commonDefs",
+              "-DCMAKE_CXX_FLAGS=$depCxxFlags",
               "-DBUILD_SHARED_LIBS=OFF",
               "-DBUILD_GMOCK=ON",
               "-DINSTALL_GTEST=ON"
@@ -426,7 +427,7 @@ jobs:
           $srcDir = "$($env:GITHUB_WORKSPACE)\external\libphonenumber\cpp"
           $configs = "${{ inputs.configurations }}".Split(";", [System.StringSplitOptions]::RemoveEmptyEntries)
 
-          $commonDefs = "/DWIN32_LEAN_AND_MEAN /DNOMINMAX"
+          $commonDefs = "/DWIN32_LEAN_AND_MEAN /DNOMINMAX /DWIN32"
           if ($win7Target -eq "true") {
             $commonDefs = "$commonDefs /D_WIN32_WINNT=0x0601 /DWINVER=0x0601"
           }
@@ -453,7 +454,8 @@ jobs:
               throw "dirent.h was not found in $incDir."
             }
 
-            $cAndCxxFlags = "$crtFlag $commonDefs /DI18N_PHONENUMBERS_USE_STDMUTEX /I`"$incDir`""
+            $cFlags = "$crtFlag $commonDefs /I`"$incDir`""
+            $cxxFlags = "$crtFlag $commonDefs /EHsc /Zc:__cplusplus /DI18N_PHONENUMBERS_USE_STDMUTEX /I`"$incDir`""
 
             $icuI18nLib = Join-Path $libDir "icuin.lib"
             if (-not (Test-Path $icuI18nLib)) { $icuI18nLib = Join-Path $libDir "icuind.lib" }
@@ -503,8 +505,9 @@ jobs:
                 "-DCMAKE_CXX_STANDARD=17",
                 "-DABSL_PROPAGATE_CXX_STD=ON",
                 "-DCMAKE_MSVC_RUNTIME_LIBRARY=$msvcRuntime",
-                "-DCMAKE_C_FLAGS=$cAndCxxFlags",
-                "-DCMAKE_CXX_FLAGS=$cAndCxxFlags",
+                "-DCMAKE_VERBOSE_MAKEFILE=ON",
+                "-DCMAKE_C_FLAGS=$cFlags",
+                "-DCMAKE_CXX_FLAGS=$cxxFlags",
                 "-DCMAKE_SHARED_LINKER_FLAGS=$sharedLinkFlags",
                 "-DBUILD_SHARED_LIBS=ON",
                 "-DBUILD_STATIC_LIBS=OFF",
@@ -525,7 +528,7 @@ jobs:
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
               Write-Host "Building $arch ($cfg)..."
-              cmake --build $buildDir --config $cfg --parallel 2
+              cmake --build $buildDir --config $cfg --verbose --parallel 2
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
               if (-not $skipCtest) {
@@ -537,7 +540,7 @@ jobs:
               }
 
               Write-Host "Installing $arch ($cfg)..."
-              cmake --build $buildDir --config $cfg --target install --parallel 2
+              cmake --build $buildDir --config $cfg --target install --verbose --parallel 2
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             } finally {
               $env:PATH = $prevPath
