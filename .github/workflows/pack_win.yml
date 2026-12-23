@@ -121,7 +121,7 @@ jobs:
           path: external/libphonenumber
           fetch-depth: 1
 
-      - name: Build Static ICU, Abseil, and Protobuf (${{ matrix.arch }})
+      - name: Build Static ICU (MSBuild), Abseil, and Protobuf (${{ matrix.arch }})
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -132,11 +132,27 @@ jobs:
           $win7Target = $env:WIN7_TARGET
           $configs = "${{ inputs.configurations }}".Split(";", [System.StringSplitOptions]::RemoveEmptyEntries)
 
+          # Load VS 2022 developer environment so msbuild.exe and MSVC tools are available
+          $vsInstallPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.Component.MSBuild -property installationPath
+          if (-not $vsInstallPath) {
+            throw "Visual Studio 2022 installation with MSBuild not found."
+          }
+          $devShellDll = Join-Path $vsInstallPath "Common7\Tools\Microsoft.VisualStudio.DevShell.Launcher.dll"
+          if (Test-Path $devShellDll) {
+            Import-Module $devShellDll
+            $vsArch = switch ($arch) {
+              "x86"   { "x86" }
+              "x64"   { "amd64" }
+              "ARM64" { "arm64" }
+            }
+            Enter-VsDevShell -VsInstallPath $vsInstallPath -DevCmdArguments "-arch=$vsArch" -SkipAutomaticLocation
+          }
+
           $srcRoot = "$($env:RUNNER_TEMP)\lpn-src-$arch"
           New-Item -ItemType Directory -Path $srcRoot -Force | Out-Null
 
           # Download ICU
-          $icuArchive = Join-Path $srcRoot "icu.zip"
+          $icuArchive = Join-Path $srcRoot "icu-${{ inputs.icu_tag }}.zip"
           $icuUrl = "https://github.com/unicode-org/icu/archive/refs/tags/${{ inputs.icu_tag }}.zip"
           if (-not (Test-Path $icuArchive)) {
             Invoke-WebRequest -Uri $icuUrl -OutFile $icuArchive
@@ -146,7 +162,9 @@ jobs:
             Expand-Archive -Path $icuArchive -DestinationPath $icuExtractDir -Force
           }
           $icuSource = Get-ChildItem -Path $icuExtractDir -Directory | Select-Object -First 1
-          $icuCmakeSrc = Join-Path $icuSource.FullName "icu4c\source"
+          $icuRootDir = $icuSource.FullName
+          $icu4cDir = Join-Path $icuRootDir "icu4c"
+          $icuSln = Join-Path $icu4cDir "source\allinone\allinone.sln"
 
           # Download Abseil
           $abslVer = "${{ inputs.abseil_version }}"
@@ -210,36 +228,43 @@ jobs:
             if ([string]::IsNullOrWhiteSpace($cfg)) { continue }
 
             $depsPrefix = "$($env:RUNNER_TEMP)\lpn-deps-$arch-$cfg"
-            New-Item -ItemType Directory -Path $depsPrefix -Force | Out-Null
+            $depsLibDir = Join-Path $depsPrefix "lib"
+            $depsIncDir = Join-Path $depsPrefix "include"
+            $depsBinDir = Join-Path $depsPrefix "bin"
+            New-Item -ItemType Directory -Path $depsPrefix, $depsLibDir, $depsIncDir, $depsBinDir -Force | Out-Null
 
             $crtFlag = if ($cfg -eq "Debug") { "/MDd" } else { "/MD" }
             $msvcRuntime = if ($cfg -eq "Debug") { "MultiThreadedDebugDLL" } else { "MultiThreadedDLL" }
 
-            # 1. Static ICU (if CMakeLists.txt is present in icu4c/source)
-            if (Test-Path (Join-Path $icuCmakeSrc "CMakeLists.txt")) {
-              $icuBuild = Join-Path $srcRoot "build-icu-$arch-$cfg"
-              if (Test-Path $icuBuild) { Remove-Item $icuBuild -Recurse -Force }
+            # 1. Build ICU via MSBuild per configuration (fresh copy so outputs don't collide across configs)
+            $icuCfgDir = Join-Path $srcRoot "icu-build-$arch-$cfg"
+            if (Test-Path $icuCfgDir) { Remove-Item $icuCfgDir -Recurse -Force }
+            Copy-Item -Path $icu4cDir -Destination $icuCfgDir -Recurse -Force
+            $icuCfgSln = Join-Path $icuCfgDir "source\allinone\allinone.sln"
 
-              $icuArgs = @(
-                "-S", $icuCmakeSrc,
-                "-B", $icuBuild,
-                "-G", "Visual Studio 17 2022",
-                "-A", $cmakeArch,
-                "-DCMAKE_INSTALL_PREFIX=$depsPrefix",
-                "-DCMAKE_MSVC_RUNTIME_LIBRARY=$msvcRuntime",
-                "-DCMAKE_C_FLAGS=$crtFlag $commonDefs",
-                "-DCMAKE_CXX_FLAGS=$crtFlag $commonDefs",
-                "-DBUILD_SHARED_LIBS=OFF"
-              )
-              if (-not [string]::IsNullOrWhiteSpace($toolset)) { $icuArgs += @("-T", $toolset) }
-              cmake @icuArgs
-              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-              cmake --build $icuBuild --config $cfg --target install --parallel 2
-              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            } else {
-              throw "ICU release '${{ inputs.icu_tag }}' does not include CMakeLists.txt in icu4c/source; choose an ICU version with CMake support or pre-stage static ICU."
+            $msbuildArgs = @(
+              $icuCfgSln,
+              "/p:Configuration=$cfg",
+              "/p:Platform=$cmakeArch",
+              "/p:RuntimeLibrary=$msvcRuntime",
+              "/p:AdditionalOptions=`"$commonDefs`"",
+              "/m:2",
+              "/v:minimal"
+            )
+            if (-not [string]::IsNullOrWhiteSpace($toolset)) {
+              $msbuildArgs += "/p:PlatformToolset=$toolset"
             }
+
+            Write-Host "Building ICU via MSBuild ($arch, $cfg, $msvcRuntime)..."
+            & msbuild @msbuildArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            # Copy ICU headers, static libraries, and binaries into unified deps prefix
+            Copy-Item -Path (Join-Path $icuCfgDir "include\*") -Destination $depsIncDir -Recurse -Force
+            Get-ChildItem -Path $icuCfgDir -Include "*.lib" -Recurse -ErrorAction SilentlyContinue |
+              Copy-Item -Destination $depsLibDir -Force
+            Get-ChildItem -Path $icuCfgDir -Include "*.dll", "*.exe" -Recurse -ErrorAction SilentlyContinue |
+              Copy-Item -Destination $depsBinDir -Force
 
             # 2. Static Abseil
             $abslBuild = Join-Path $srcRoot "build-absl-$arch-$cfg"
@@ -333,6 +358,7 @@ jobs:
 
             $libDir = Join-Path $depsPrefix "lib"
             $incDir = Join-Path $depsPrefix "include"
+            $binDir = Join-Path $depsPrefix "bin"
 
             $icuI18nLib = Join-Path $libDir "icuin.lib"
             if (-not (Test-Path $icuI18nLib)) { $icuI18nLib = Join-Path $libDir "icuind.lib" }
@@ -355,52 +381,65 @@ jobs:
               $abslDirArgs = @("-Dabsl_DIR=$($abslConfigPath.Directory.FullName)")
             }
 
-            $cmakeArgs = @(
-              "-S", $srcDir,
-              "-B", $buildDir,
-              "-G", "Visual Studio 17 2022",
-              "-A", $cmakeArch,
-              "-DCMAKE_INSTALL_PREFIX=$installDir",
-              "-DCMAKE_PREFIX_PATH=$depsPrefix",
-              "-DCMAKE_CXX_STANDARD=17",
-              "-DABSL_PROPAGATE_CXX_STD=ON",
-              "-DCMAKE_MSVC_RUNTIME_LIBRARY=$msvcRuntime",
-              "-DCMAKE_C_FLAGS=$crtFlag $commonDefs",
-              "-DCMAKE_CXX_FLAGS=$crtFlag $commonDefs",
-              "-DCMAKE_SHARED_LINKER_FLAGS=$sharedLinkFlags",
-              "-DBUILD_SHARED_LIBS=ON",
-              "-DBUILD_STATIC_LIBS=OFF",
-              "-DUSE_BOOST=OFF",
-              "-DUSE_STDMUTEX=ON",
-              "-DICU_ROOT=$depsPrefix",
-              "-DICU_I18N_INCLUDE_DIR=$incDir",
-              "-DICU_I18N_LIB=$icuI18nLib",
-              "-DICU_UC_INCLUDE_DIR=$incDir",
-              "-DICU_UC_LIB=$icuUcLib"
-            ) + $abslDirArgs
-
-            if (-not [string]::IsNullOrWhiteSpace($toolset)) {
-              $cmakeArgs += @("-T", $toolset)
+            $protocExe = Get-ChildItem -Path $depsPrefix -Filter "protoc.exe" -Recurse -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+            $protocArgs = @()
+            if ($protocExe) {
+              $protocArgs = @("-DPROTOC_EXECUTABLE=$($protocExe.FullName)")
             }
 
-            cmake @cmakeArgs
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $prevPath = $env:PATH
+            $env:PATH = "$binDir;$libDir;$env:PATH"
+            try {
+              $cmakeArgs = @(
+                "-S", $srcDir,
+                "-B", $buildDir,
+                "-G", "Visual Studio 17 2022",
+                "-A", $cmakeArch,
+                "-DCMAKE_INSTALL_PREFIX=$installDir",
+                "-DCMAKE_PREFIX_PATH=$depsPrefix",
+                "-DCMAKE_CXX_STANDARD=17",
+                "-DABSL_PROPAGATE_CXX_STD=ON",
+                "-DCMAKE_MSVC_RUNTIME_LIBRARY=$msvcRuntime",
+                "-DCMAKE_C_FLAGS=$crtFlag $commonDefs",
+                "-DCMAKE_CXX_FLAGS=$crtFlag $commonDefs",
+                "-DCMAKE_SHARED_LINKER_FLAGS=$sharedLinkFlags",
+                "-DBUILD_SHARED_LIBS=ON",
+                "-DBUILD_STATIC_LIBS=OFF",
+                "-DUSE_BOOST=OFF",
+                "-DUSE_STDMUTEX=ON",
+                "-DICU_ROOT=$depsPrefix",
+                "-DICU_I18N_INCLUDE_DIR=$incDir",
+                "-DICU_I18N_LIB=$icuI18nLib",
+                "-DICU_UC_INCLUDE_DIR=$incDir",
+                "-DICU_UC_LIB=$icuUcLib"
+              ) + $abslDirArgs + $protocArgs
 
-            Write-Host "Building $arch ($cfg)..."
-            cmake --build $buildDir --config $cfg --parallel 2
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              if (-not [string]::IsNullOrWhiteSpace($toolset)) {
+                $cmakeArgs += @("-T", $toolset)
+              }
 
-            if (-not $skipCtest) {
-              Write-Host "Running ctest for $arch ($cfg)..."
-              ctest --test-dir $buildDir -C $cfg --output-on-failure
+              cmake @cmakeArgs
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            } else {
-              Write-Host "Skipping ctest for $arch on x64 runner."
-            }
 
-            Write-Host "Installing $arch ($cfg)..."
-            cmake --build $buildDir --config $cfg --target install --parallel 2
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              Write-Host "Building $arch ($cfg)..."
+              cmake --build $buildDir --config $cfg --parallel 2
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+              if (-not $skipCtest) {
+                Write-Host "Running ctest for $arch ($cfg)..."
+                ctest --test-dir $buildDir -C $cfg --output-on-failure
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              } else {
+                Write-Host "Skipping ctest for $arch on x64 runner."
+              }
+
+              Write-Host "Installing $arch ($cfg)..."
+              cmake --build $buildDir --config $cfg --target install --parallel 2
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            } finally {
+              $env:PATH = $prevPath
+            }
 
             $builtDlls = Get-ChildItem -Path $installDir -Filter "*.dll" -Recurse -ErrorAction SilentlyContinue
             foreach ($dll in $builtDlls) {
