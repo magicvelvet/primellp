@@ -370,6 +370,7 @@ jobs:
               "-DCMAKE_C_FLAGS=$crtFlag $commonDefs",
               "-DCMAKE_CXX_FLAGS=$depCxxFlags",
               "-DBUILD_SHARED_LIBS=OFF",
+              "-Dprotobuf_MSVC_STATIC_RUNTIME=OFF",
               "-Dprotobuf_BUILD_TESTS=OFF",
               "-Dprotobuf_BUILD_PROTOC_BINARIES=ON",
               "-Dprotobuf_ABSL_PROVIDER=package"
