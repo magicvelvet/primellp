@@ -40,6 +40,11 @@ on:
         required: true
         default: "3.21.12"
         type: string
+      abseil_version:
+        description: "Abseil release tag (e.g. 20220623.1)"
+        required: true
+        default: "20220623.1"
+        type: string
       icu_tag:
         description: "ICU release tag (e.g. release-74-2)"
         required: true
@@ -117,6 +122,7 @@ jobs:
           IMAGE="${{ matrix.image }}"
           CONFIGURATIONS="${{ inputs.configurations }}"
           PROTOBUF_VER="${{ inputs.protobuf_version }}"
+          ABSEIL_VER="${{ inputs.abseil_version }}"
           ICU_TAG="${{ inputs.icu_tag }}"
           HIDE_DEP_SYMBOLS="${{ inputs.hide_dep_symbols }}"
           ARCH="${{ matrix.arch }}"
@@ -126,6 +132,7 @@ jobs:
           docker run --rm -i \
             -e "CONFIGURATIONS=$CONFIGURATIONS" \
             -e "PROTOBUF_VER=$PROTOBUF_VER" \
+            -e "ABSEIL_VER=$ABSEIL_VER" \
             -e "ICU_TAG=$ICU_TAG" \
             -e "HIDE_DEP_SYMBOLS=$HIDE_DEP_SYMBOLS" \
             -e "TARGET_ARCH=$ARCH" \
@@ -188,7 +195,7 @@ jobs:
             popd >/dev/null
           fi
 
-          # 2. Manually build static protobuf (no tests) with -fPIC
+          # 2. Manually build static protobuf (no gtest/tests) with -fPIC
           PROTOBUF_VER="${PROTOBUF_VER:-3.21.12}"
           PB_TAG="v${PROTOBUF_VER}"
           PB_BARE_VER=""
@@ -243,6 +250,27 @@ jobs:
             cmake --build "$PB_DIR/build-lpn" --target install -j "$JOBS"
           fi
 
+          # 3. Manually build static abseil-cpp with -fPIC so find_package(absl) finds static libs
+          ABSEIL_VER="${ABSEIL_VER:-20220623.1}"
+          if [ ! -f "$DEPS_PREFIX/lib/cmake/absl/abslConfig.cmake" ] && [ ! -f "$DEPS_PREFIX/lib64/cmake/absl/abslConfig.cmake" ]; then
+            rm -rf "$DEPS_SRC/abseil-cpp"*
+            echo "Downloading abseil-cpp ${ABSEIL_VER}..."
+            curl -fsSL "https://github.com/abseil/abseil-cpp/archive/refs/tags/${ABSEIL_VER}.tar.gz" -o "$DEPS_SRC/abseil-cpp.tar.gz"
+            tar -xzf "$DEPS_SRC/abseil-cpp.tar.gz" -C "$DEPS_SRC"
+            ABSL_DIR_SRC="$(find "$DEPS_SRC" -maxdepth 1 -type d -name "abseil-cpp-*" | head -n 1)"
+
+            cmake -S "$ABSL_DIR_SRC" -B "$ABSL_DIR_SRC/build-lpn" -G "$GENERATOR" \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_INSTALL_PREFIX="$DEPS_PREFIX" \
+              -DCMAKE_INSTALL_LIBDIR=lib \
+              -DCMAKE_CXX_STANDARD=17 \
+              -DABSL_PROPAGATE_CXX_STD=ON \
+              -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+              -DBUILD_SHARED_LIBS=OFF \
+              -DABSL_BUILD_TESTING=OFF
+            cmake --build "$ABSL_DIR_SRC/build-lpn" --target install -j "$JOBS"
+          fi
+
           ICU_INC="$DEPS_PREFIX/include"
           ICU_LIB_DIR="$DEPS_PREFIX/lib"
           [ -d "$DEPS_PREFIX/lib64" ] && [ -f "$DEPS_PREFIX/lib64/libicuuc.a" ] && ICU_LIB_DIR="$DEPS_PREFIX/lib64"
@@ -284,7 +312,7 @@ jobs:
           EOF
 
           SYS_LIBS="-lpthread -ldl -lz"
-          SHARED_LINK_EXTRA="$SYS_LIBS"
+          SHARED_LINK_EXTRA="$WHOLE_ARCHIVE_FLAGS $SYS_LIBS"
           EXE_LINK_EXTRA="$SYS_LIBS"
           if [ "$HIDE_DEP_SYMBOLS" = "true" ]; then
             SHARED_LINK_EXTRA="$SHARED_LINK_EXTRA -Wl,--version-script=${VERSION_SCRIPT}"
@@ -310,6 +338,7 @@ jobs:
               -DCMAKE_C_FLAGS="-fPIC" \
               -DCMAKE_SHARED_LINKER_FLAGS="$SHARED_LINK_EXTRA" \
               -DCMAKE_EXE_LINKER_FLAGS="$EXE_LINK_EXTRA" \
+              ${ABSL_DIR_FLAG:+"$ABSL_DIR_FLAG"} \
               -DBUILD_SHARED_LIBS=ON \
               -DBUILD_STATIC_LIBS=OFF \
               -DBUILD_TESTING=OFF \
@@ -322,6 +351,12 @@ jobs:
               -DICU_UC_LIB="$ICU_UC_LIB"
 
             cmake --build "$build_dir" --target install -j "$JOBS"
+
+            # Ensure generate_geocoding_data is included in install_dir if not installed by default
+            if [ -f "$build_dir/tools/generate_geocoding_data" ] && [ ! -f "$install_dir/bin/generate_geocoding_data" ]; then
+              mkdir -p "$install_dir/bin"
+              cp -f "$build_dir/tools/generate_geocoding_data" "$install_dir/bin/generate_geocoding_data"
+            fi
 
             SO_PATH="$(find "$install_dir" -name "libphonenumber.so*" -type f | head -n 1)"
             if [ -n "$SO_PATH" ]; then
