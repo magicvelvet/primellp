@@ -453,7 +453,7 @@ jobs:
               throw "dirent.h was not found in $incDir."
             }
 
-            $cAndCxxFlags = "$crtFlag $commonDefs /I`"$incDir`""
+            $cAndCxxFlags = "$crtFlag $commonDefs /DI18N_PHONENUMBERS_USE_STDMUTEX /I`"$incDir`""
 
             $icuI18nLib = Join-Path $libDir "icuin.lib"
             if (-not (Test-Path $icuI18nLib)) { $icuI18nLib = Join-Path $libDir "icuind.lib" }
