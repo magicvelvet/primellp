@@ -141,9 +141,10 @@ jobs:
           $win7Target = $env:WIN7_TARGET
           $configs = "${{ inputs.configurations }}".Split(";", [System.StringSplitOptions]::RemoveEmptyEntries)
 
-          # Locate msbuild.exe directly via vswhere and known VS paths
+          # Locate msbuild.exe and lib.exe directly via vswhere and known VS paths
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $msbuildExe = $null
+          $vsInstallPath = $null
 
           if (Test-Path $vswhere) {
             $vsInstallPath = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -property installationPath | Select-Object -First 1
@@ -180,7 +181,29 @@ jobs:
             throw "Could not locate msbuild.exe on the runner."
           }
 
+          $libExe = Get-Command "lib.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1
+          if (-not $libExe -and $vsInstallPath) {
+            $vcToolsRoot = Join-Path $vsInstallPath "VC\Tools\MSVC"
+            if (Test-Path $vcToolsRoot) {
+              $latestVc = Get-ChildItem -Path $vcToolsRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
+              if ($latestVc) {
+                $libCandidates = @(
+                  (Join-Path $latestVc.FullName "bin\Hostx64\x64\lib.exe"),
+                  (Join-Path $latestVc.FullName "bin\Hostx64\x86\lib.exe"),
+                  (Join-Path $latestVc.FullName "bin\Hostx64\arm64\lib.exe")
+                )
+                foreach ($lc in $libCandidates) {
+                  if (Test-Path $lc) {
+                    $libExe = $lc
+                    break
+                  }
+                }
+              }
+            }
+          }
+
           Write-Host "Using MSBuild: $msbuildExe"
+          if ($libExe) { Write-Host "Using lib.exe: $libExe" }
 
           $srcRoot = "$($env:RUNNER_TEMP)\lpn-src-$arch"
           New-Item -ItemType Directory -Path $srcRoot -Force | Out-Null
@@ -298,20 +321,76 @@ jobs:
 
             $crtFlag = if ($cfg -eq "Debug") { "/MDd" } else { "/MD" }
             $msvcRuntime = if ($cfg -eq "Debug") { "MultiThreadedDebugDLL" } else { "MultiThreadedDLL" }
-            $depCxxFlags = "$crtFlag $commonDefs /EHsc /Zc:__cplusplus"
+            $depCxxFlags = "$crtFlag $commonDefs /EHsc /Zc:__cplusplus /utf-8"
 
-            # 1. Build ICU via MSBuild per configuration
+            # 1. Build ICU via MSBuild per configuration (patched to StaticLibrary + U_STATIC_IMPLEMENTATION)
             $icuCfgDir = Join-Path $srcRoot "icu-build-$arch-$cfg"
             if (Test-Path $icuCfgDir) { Remove-Item $icuCfgDir -Recurse -Force }
             Copy-Item -Path $icu4cDir -Destination $icuCfgDir -Recurse -Force
+
+            $icuStaticProjects = @(
+              "common.vcxproj",
+              "i18n.vcxproj",
+              "stubdata.vcxproj",
+              "makedata.vcxproj",
+              "pkgdata.vcxproj",
+              "genccode.vcxproj",
+              "icupkg.vcxproj",
+              "gennorm2.vcxproj",
+              "gensprep.vcxproj",
+              "genrb.vcxproj",
+              "derb.vcxproj",
+              "genbrk.vcxproj",
+              "gencfu.vcxproj"
+            )
+
+            Get-ChildItem -Path (Join-Path $icuCfgDir "source") -Filter "*.vcxproj" -Recurse | ForEach-Object {
+              $vcxproj = $_.FullName
+              [xml]$xml = Get-Content -Path $vcxproj
+              $ns = $xml.DocumentElement.NamespaceURI
+              $mgr = New-Object System.Xml.XmlNamespaceManager($xml.NameTable)
+              $mgr.AddNamespace("ms", $ns)
+
+              $modified = $false
+              if ($icuStaticProjects -contains $_.Name) {
+                $cfgNodes = $xml.SelectNodes("//ms:ConfigurationType", $mgr)
+                foreach ($cn in $cfgNodes) {
+                  if ($cn.InnerText -eq "DynamicLibrary") {
+                    $cn.InnerText = "StaticLibrary"
+                    $modified = $true
+                  }
+                }
+              }
+
+              $defsNodes = $xml.SelectNodes("//ms:ItemDefinitionGroup/ms:ClCompile/ms:PreprocessorDefinitions", $mgr)
+              foreach ($dn in $defsNodes) {
+                $cur = $dn.InnerText
+                if ($cur -notmatch "U_STATIC_IMPLEMENTATION") {
+                  $dn.InnerText = "U_STATIC_IMPLEMENTATION;$cur"
+                  $modified = $true
+                }
+                if ($cur -notmatch "U_CHARSET_IS_UTF8") {
+                  $dn.InnerText = "U_CHARSET_IS_UTF8;$($dn.InnerText)"
+                  $modified = $true
+                }
+              }
+
+              if ($modified) {
+                $xml.Save($vcxproj)
+              }
+            }
+
             $icuCfgSln = Join-Path $icuCfgDir "source\allinone\allinone.sln"
+            $icuCommonVcxproj = Join-Path $icuCfgDir "source\common\common.vcxproj"
+            $icuI18nVcxproj = Join-Path $icuCfgDir "source\i18n\i18n.vcxproj"
+            $icuTargetSln = if ((Test-Path $icuCommonVcxproj) -and (Test-Path $icuI18nVcxproj)) { $icuCfgSln } else { $icuCfgSln }
 
             $msbuildArgs = @(
-              $icuCfgSln,
+              $icuTargetSln,
               "/p:Configuration=$cfg",
               "/p:Platform=$cmakeArch",
               "/p:RuntimeLibrary=$msvcRuntime",
-              "/p:AdditionalOptions=$commonDefs",
+              "/p:AdditionalOptions=$commonDefs /utf-8",
               "/m:2",
               "/v:minimal"
             )
@@ -319,12 +398,19 @@ jobs:
               $msbuildArgs += "/p:PlatformToolset=$toolset"
             }
 
-            Write-Host "Building ICU via MSBuild ($arch, $cfg, $msvcRuntime)..."
+            Write-Host "Building static ICU via MSBuild ($arch, $cfg, $msvcRuntime)..."
             & $msbuildExe @msbuildArgs
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
             Copy-Item -Path (Join-Path $icuCfgDir "include\*") -Destination $depsIncDir -Recurse -Force
             Get-ChildItem -Path $icuCfgDir -Include "*.lib" -Recurse -ErrorAction SilentlyContinue |
+              Where-Object {
+                $_.Name -notlike "icutest*" -and
+                $_.Name -notlike "intltest*" -and
+                $_.Name -notlike "uconv*" -and
+                $_.Name -notlike "iotest*" -and
+                $_.Name -notlike "ctestfw*"
+              } |
               Copy-Item -Destination $depsLibDir -Force
             Get-ChildItem -Path $icuCfgDir -Include "*.dll", "*.exe" -Recurse -ErrorAction SilentlyContinue |
               Copy-Item -Destination $depsBinDir -Force
@@ -342,7 +428,7 @@ jobs:
               "-DCMAKE_CXX_STANDARD=17",
               "-DABSL_PROPAGATE_CXX_STD=ON",
               "-DCMAKE_MSVC_RUNTIME_LIBRARY=$msvcRuntime",
-              "-DCMAKE_C_FLAGS=$crtFlag $commonDefs",
+              "-DCMAKE_C_FLAGS=$crtFlag $commonDefs /utf-8",
               "-DCMAKE_CXX_FLAGS=$depCxxFlags",
               "-DBUILD_SHARED_LIBS=OFF",
               "-DABSL_BUILD_TESTING=OFF"
@@ -367,7 +453,7 @@ jobs:
               "-DCMAKE_PREFIX_PATH=$depsPrefix",
               "-DCMAKE_CXX_STANDARD=17",
               "-DCMAKE_MSVC_RUNTIME_LIBRARY=$msvcRuntime",
-              "-DCMAKE_C_FLAGS=$crtFlag $commonDefs",
+              "-DCMAKE_C_FLAGS=$crtFlag $commonDefs /utf-8",
               "-DCMAKE_CXX_FLAGS=$depCxxFlags",
               "-DBUILD_SHARED_LIBS=OFF",
               "-Dprotobuf_MSVC_STATIC_RUNTIME=OFF",
@@ -382,6 +468,20 @@ jobs:
             cmake --build $pbBuild --config $cfg --target install --parallel 2
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+            # Remove version.res from installed static libprotobuf*.lib to prevent LNK1241 under /WHOLEARCHIVE
+            if ($libExe) {
+              $pbLibs = Get-ChildItem -Path $depsLibDir -Filter "libprotobuf*.lib" -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -notlike "libprotobuf-lite*" }
+              foreach ($pbLib in $pbLibs) {
+                $members = & $libExe /NOLOGO /LIST $pbLib.FullName 2>$null
+                if ($members -match "(^|[\\/])version\.res$") {
+                  Write-Host "Removing version.res from $($pbLib.Name)..."
+                  & $libExe /NOLOGO /REMOVE:version.res $pbLib.FullName
+                  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                }
+              }
+            }
+
             # 4. Static GoogleTest
             $gtestBuild = Join-Path $srcRoot "build-gtest-$arch-$cfg"
             if (Test-Path $gtestBuild) { Remove-Item $gtestBuild -Recurse -Force }
@@ -395,7 +495,7 @@ jobs:
               "-DCMAKE_CXX_STANDARD=17",
               "-DCMAKE_MSVC_RUNTIME_LIBRARY=$msvcRuntime",
               "-Dgtest_force_shared_crt=ON",
-              "-DCMAKE_C_FLAGS=$crtFlag $commonDefs",
+              "-DCMAKE_C_FLAGS=$crtFlag $commonDefs /utf-8",
               "-DCMAKE_CXX_FLAGS=$depCxxFlags",
               "-DBUILD_SHARED_LIBS=OFF",
               "-DBUILD_GMOCK=ON",
@@ -428,7 +528,7 @@ jobs:
           $srcDir = "$($env:GITHUB_WORKSPACE)\external\libphonenumber\cpp"
           $configs = "${{ inputs.configurations }}".Split(";", [System.StringSplitOptions]::RemoveEmptyEntries)
 
-          $commonDefs = "/DWIN32_LEAN_AND_MEAN /DNOMINMAX /DWIN32"
+          $commonDefs = "/DWIN32_LEAN_AND_MEAN /DNOMINMAX /DWIN32 /DU_STATIC_IMPLEMENTATION"
           if ($win7Target -eq "true") {
             $commonDefs = "$commonDefs /D_WIN32_WINNT=0x0601 /DWINVER=0x0601"
           }
@@ -455,8 +555,8 @@ jobs:
               throw "dirent.h was not found in $incDir."
             }
 
-            $cFlags = "$crtFlag $commonDefs /I`"$incDir`""
-            $cxxFlags = "$crtFlag $commonDefs /EHsc /Zc:__cplusplus /DI18N_PHONENUMBERS_USE_STDMUTEX /I`"$incDir`""
+            $cFlags = "$crtFlag $commonDefs /utf-8 /I`"$incDir`""
+            $cxxFlags = "$crtFlag $commonDefs /EHsc /Zc:__cplusplus /utf-8 /DI18N_PHONENUMBERS_USE_STDMUTEX /I`"$incDir`""
 
             $icuI18nLib = Join-Path $libDir "icuin.lib"
             if (-not (Test-Path $icuI18nLib)) { $icuI18nLib = Join-Path $libDir "icuind.lib" }
@@ -470,7 +570,12 @@ jobs:
                 $_.Name -notlike "gmock*" -and
                 $_.Name -notlike "gtest*" -and
                 $_.Name -notlike "libprotobuf-lite*" -and
-                $_.Name -notlike "libprotoc*"
+                $_.Name -notlike "libprotoc*" -and
+                $_.Name -notlike "icutest*" -and
+                $_.Name -notlike "intltest*" -and
+                $_.Name -notlike "uconv*" -and
+                $_.Name -notlike "iotest*" -and
+                $_.Name -notlike "ctestfw*"
               }
 
             foreach ($lib in $staticLibs) {
