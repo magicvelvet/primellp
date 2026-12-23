@@ -43,6 +43,11 @@ on:
         required: true
         default: "release-74-2"
         type: string
+      googletest_tag:
+        description: "GoogleTest release tag (e.g. v1.14.0)"
+        required: true
+        default: "v1.14.0"
+        type: string
       win7_target:
         description: "Set Windows 7 target macros (_WIN32_WINNT=0x0601, WINVER=0x0601) and inspect DLL imports"
         required: true
@@ -121,7 +126,7 @@ jobs:
           path: external/libphonenumber
           fetch-depth: 1
 
-      - name: Build Static ICU (MSBuild), Abseil, and Protobuf (${{ matrix.arch }})
+      - name: Build Static ICU (MSBuild), Abseil, Protobuf, and GoogleTest (${{ matrix.arch }})
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -187,8 +192,7 @@ jobs:
             Expand-Archive -Path $icuArchive -DestinationPath $icuExtractDir -Force
           }
           $icuSource = Get-ChildItem -Path $icuExtractDir -Directory | Select-Object -First 1
-          $icuRootDir = $icuSource.FullName
-          $icu4cDir = Join-Path $icuRootDir "icu4c"
+          $icu4cDir = Join-Path $icuSource.FullName "icu4c"
 
           # Download Abseil
           $abslVer = "${{ inputs.abseil_version }}"
@@ -242,6 +246,19 @@ jobs:
             $pbCmakeSrc = Join-Path $pbTop.FullName "cmake"
           }
 
+          # Download GoogleTest
+          $gtestTag = "${{ inputs.googletest_tag }}"
+          $gtestArchive = Join-Path $srcRoot "googletest-$gtestTag.zip"
+          $gtestUrl = "https://github.com/google/googletest/archive/refs/tags/${gtestTag}.zip"
+          if (-not (Test-Path $gtestArchive)) {
+            Invoke-WebRequest -Uri $gtestUrl -OutFile $gtestArchive
+          }
+          $gtestExtractDir = Join-Path $srcRoot "gtest-src"
+          if (-not (Test-Path $gtestExtractDir)) {
+            Expand-Archive -Path $gtestArchive -DestinationPath $gtestExtractDir -Force
+          }
+          $gtestSource = Get-ChildItem -Path $gtestExtractDir -Directory | Select-Object -First 1
+
           $commonDefs = "/DWIN32_LEAN_AND_MEAN /DNOMINMAX"
           if ($win7Target -eq "true") {
             $commonDefs = "$commonDefs /D_WIN32_WINNT=0x0601 /DWINVER=0x0601"
@@ -283,7 +300,6 @@ jobs:
             & $msbuildExe @msbuildArgs
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-            # Copy ICU headers, libraries, and binaries into unified deps prefix
             Copy-Item -Path (Join-Path $icuCfgDir "include\*") -Destination $depsIncDir -Recurse -Force
             Get-ChildItem -Path $icuCfgDir -Include "*.lib" -Recurse -ErrorAction SilentlyContinue |
               Copy-Item -Destination $depsLibDir -Force
@@ -341,6 +357,32 @@ jobs:
 
             cmake --build $pbBuild --config $cfg --target install --parallel 2
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            # 4. Static GoogleTest
+            $gtestBuild = Join-Path $srcRoot "build-gtest-$arch-$cfg"
+            if (Test-Path $gtestBuild) { Remove-Item $gtestBuild -Recurse -Force }
+
+            $gtestArgs = @(
+              "-S", $gtestSource.FullName,
+              "-B", $gtestBuild,
+              "-G", "Visual Studio 17 2022",
+              "-A", $cmakeArch,
+              "-DCMAKE_INSTALL_PREFIX=$depsPrefix",
+              "-DCMAKE_CXX_STANDARD=17",
+              "-DCMAKE_MSVC_RUNTIME_LIBRARY=$msvcRuntime",
+              "-Dgtest_force_shared_crt=ON",
+              "-DCMAKE_C_FLAGS=$crtFlag $commonDefs",
+              "-DCMAKE_CXX_FLAGS=$crtFlag $commonDefs",
+              "-DBUILD_SHARED_LIBS=OFF",
+              "-DBUILD_GMOCK=ON",
+              "-DINSTALL_GTEST=ON"
+            )
+            if (-not [string]::IsNullOrWhiteSpace($toolset)) { $gtestArgs += @("-T", $toolset) }
+            cmake @gtestArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            cmake --build $gtestBuild --config $cfg --target install --parallel 2
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
         env:
           TARGET_ARCH: ${{ matrix.arch }}
@@ -384,6 +426,10 @@ jobs:
             $incDir = Join-Path $depsPrefix "include"
             $binDir = Join-Path $depsPrefix "bin"
 
+            if (-not (Test-Path (Join-Path $incDir "gtest\gtest.h"))) {
+              throw "gtest/gtest.h was not found in $incDir after building GoogleTest."
+            }
+
             $icuI18nLib = Join-Path $libDir "icuin.lib"
             if (-not (Test-Path $icuI18nLib)) { $icuI18nLib = Join-Path $libDir "icuind.lib" }
             $icuUcLib = Join-Path $libDir "icuuc.lib"
@@ -403,6 +449,13 @@ jobs:
             $abslDirArgs = @()
             if ($abslConfigPath) {
               $abslDirArgs = @("-Dabsl_DIR=$($abslConfigPath.Directory.FullName)")
+            }
+
+            $gtestConfigPath = Get-ChildItem -Path $depsPrefix -Filter "GTestConfig.cmake" -Recurse -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+            $gtestDirArgs = @()
+            if ($gtestConfigPath) {
+              $gtestDirArgs = @("-DGTest_DIR=$($gtestConfigPath.Directory.FullName)")
             }
 
             $protocExe = Get-ChildItem -Path $depsPrefix -Filter "protoc.exe" -Recurse -ErrorAction SilentlyContinue |
@@ -437,7 +490,7 @@ jobs:
                 "-DICU_I18N_LIB=$icuI18nLib",
                 "-DICU_UC_INCLUDE_DIR=$incDir",
                 "-DICU_UC_LIB=$icuUcLib"
-              ) + $abslDirArgs + $protocArgs
+              ) + $abslDirArgs + $gtestDirArgs + $protocArgs
 
               if (-not [string]::IsNullOrWhiteSpace($toolset)) {
                 $cmakeArgs += @("-T", $toolset)
