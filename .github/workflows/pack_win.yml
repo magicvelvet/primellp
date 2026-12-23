@@ -582,6 +582,11 @@ jobs:
             } else {
               @("icuin.lib", "i18n.lib", "icuind.lib", "i18nd.lib")
             }
+            $stubCandidates = if ($cfg -eq "Debug") {
+              @("stubdatad.lib", "stubdata.lib", "icudtd.lib", "icudt.lib")
+            } else {
+              @("stubdata.lib", "stubdatad.lib", "icudt.lib", "icudtd.lib")
+            }
 
             $icuUcLib = $null
             foreach ($cand in $ucCandidates) {
@@ -597,8 +602,15 @@ jobs:
             }
             if (-not $icuI18nLib) { throw "Could not find static ICU i18n library in $libDir." }
 
+            $icuStubLib = $null
+            foreach ($cand in $stubCandidates) {
+              $p = Join-Path $libDir $cand
+              if (Test-Path $p) { $icuStubLib = $p; break }
+            }
+
             Write-Host "Resolved ICU_UC_LIB: $icuUcLib"
             Write-Host "Resolved ICU_I18N_LIB: $icuI18nLib"
+            if ($icuStubLib) { Write-Host "Resolved ICU_STUB_LIB: $icuStubLib" }
 
             $wholeArchiveFlags = @()
             $staticLibs = Get-ChildItem -Path $libDir -Filter "*.lib" -ErrorAction SilentlyContinue |
@@ -675,6 +687,29 @@ jobs:
 
               cmake @cmakeArgs
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+              # Ensure executable/test .vcxproj targets include static ICU stubdata lib so icudt74_dat resolves
+              if ($icuStubLib) {
+                $stubLeaf = Split-Path $icuStubLib -Leaf
+                Get-ChildItem -Path $buildDir -Filter "*.vcxproj" | ForEach-Object {
+                  $projPath = $_.FullName
+                  [xml]$projXml = Get-Content -Path $projPath
+                  $projNs = $projXml.DocumentElement.NamespaceURI
+                  $projMgr = New-Object System.Xml.XmlNamespaceManager($projXml.NameTable)
+                  $projMgr.AddNamespace("ms", $projNs)
+                  $depNodes = $projXml.SelectNodes("//ms:ItemDefinitionGroup/ms:Link/ms:AdditionalDependencies", $projMgr)
+                  $projMod = $false
+                  foreach ($dn in $depNodes) {
+                    if ($dn.InnerText -match "common\.lib" -and $dn.InnerText -notmatch [regex]::Escape($stubLeaf)) {
+                      $dn.InnerText = "$icuStubLib;%(AdditionalDependencies)"
+                      $projMod = $true
+                    }
+                  }
+                  if ($projMod) {
+                    $projXml.Save($projPath)
+                  }
+                }
+              }
 
               Write-Host "Generating protobuf sources serially via phonenumber target ($arch, $cfg)..."
               cmake --build $buildDir --config $cfg --target phonenumber --verbose --parallel 1
