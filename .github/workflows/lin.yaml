@@ -123,7 +123,7 @@ jobs:
 
           docker pull "$IMAGE"
 
-          docker run --rm \
+            docker run --rm -i \
             -e "CONFIGURATIONS=$CONFIGURATIONS" \
             -e "PROTOBUF_VER=$PROTOBUF_VER" \
             -e "ICU_TAG=$ICU_TAG" \
@@ -132,192 +132,195 @@ jobs:
             -v "$GITHUB_WORKSPACE:/work" \
             -w /work \
             "$IMAGE" \
-            bash -lc '
-              set -euo pipefail
+            bash -s <<'INNER_SCRIPT'
+          set -euo pipefail
 
-              export MANPATH="${MANPATH:-}"
-              for dt in /opt/rh/devtoolset-*/enable; do
-                if [ -r "$dt" ]; then
-                  set +u
-                  # shellcheck disable=SC1090
-                  source "$dt"
-                  set -u
-                fi
-              done
+          export MANPATH="${MANPATH:-}"
+          for dt in /opt/rh/devtoolset-*/enable; do
+            if [ -r "$dt" ]; then
+              set +u
+              # shellcheck disable=SC1090
+              source "$dt"
+              set -u
+            fi
+          done
 
-              export PATH="/opt/python/cp312-cp312/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+          export PATH="/opt/python/cp312-cp312/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 
-              if ! command -v cmake >/dev/null 2>&1; then
-                if command -v pip >/dev/null 2>&1; then
-                  pip install --no-cache-dir cmake ninja
-                elif command -v yum >/dev/null 2>&1; then
-                  yum install -y cmake ninja-build make gcc gcc-c++ curl tar
-                fi
+          if ! command -v cmake >/dev/null 2>&1; then
+            if command -v pip >/dev/null 2>&1; then
+              pip install --no-cache-dir cmake ninja
+            elif command -v yum >/dev/null 2>&1; then
+              yum install -y cmake ninja-build make gcc gcc-c++ curl tar
+            fi
+          fi
+
+          if command -v ninja >/dev/null 2>&1; then
+            GENERATOR="Ninja"
+          else
+            GENERATOR="Unix Makefiles"
+          fi
+
+          JOBS="$(nproc 2>/dev/null || echo 2)"
+          DEPS_PREFIX="/opt/lpn-deps"
+          DEPS_SRC="/tmp/lpn-deps-src"
+          mkdir -p "$DEPS_SRC" "$DEPS_PREFIX"
+
+          # 1. Static ICU with -fPIC and static data packaging
+          if [ ! -f "$DEPS_PREFIX/lib/libicuuc.a" ] && [ ! -f "$DEPS_PREFIX/lib64/libicuuc.a" ]; then
+            rm -rf "$DEPS_SRC/icu"*
+            curl -fsSL "https://github.com/unicode-org/icu/archive/refs/tags/${ICU_TAG}.tar.gz" -o "$DEPS_SRC/icu.tar.gz"
+            tar -xzf "$DEPS_SRC/icu.tar.gz" -C "$DEPS_SRC"
+            ICU_ROOT_DIR="$(find "$DEPS_SRC" -maxdepth 1 -type d -name "icu*" | head -n 1)"
+            ICU_SRC_DIR="$ICU_ROOT_DIR/icu4c/source"
+            ICU_BUILD_DIR="$ICU_ROOT_DIR/icu4c/build-lpn"
+            chmod +x "$ICU_SRC_DIR/runConfigureICU" "$ICU_SRC_DIR/configure" "$ICU_SRC_DIR/install-sh" || true
+            mkdir -p "$ICU_BUILD_DIR"
+            pushd "$ICU_BUILD_DIR" >/dev/null
+            CPPFLAGS="-fPIC" CFLAGS="-fPIC" CXXFLAGS="-fPIC" \
+              ../source/runConfigureICU Linux \
+              --prefix="$DEPS_PREFIX" \
+              --enable-static \
+              --disable-shared \
+              --with-data-packaging=static
+            make -j "$JOBS"
+            make install
+            popd >/dev/null
+          fi
+
+          # 2. Static protobuf with -fPIC (no tests)
+          PROTOBUF_VER="${PROTOBUF_VER:-3.21.12}"
+          PB_TAG="v${PROTOBUF_VER}"
+          PB_BARE_VER=""
+          DOWNLOADED=0
+
+          if [[ "$PROTOBUF_VER" == 3.* ]] && [ "${PROTOBUF_VER#3.}" != "$PROTOBUF_VER" ]; then
+            PB_TAG="v${PROTOBUF_VER#3.}"
+          fi
+          PB_BARE_VER="${PB_TAG#v}"
+
+          if [ ! -f "$DEPS_PREFIX/lib/libprotobuf.a" ] && [ ! -f "$DEPS_PREFIX/lib64/libprotobuf.a" ]; then
+            rm -rf "$DEPS_SRC/protobuf"*
+            PB_URLS=(
+              "https://github.com/protocolbuffers/protobuf/releases/download/${PB_TAG}/protobuf-cpp-${PROTOBUF_VER}.tar.gz"
+              "https://github.com/protocolbuffers/protobuf/releases/download/${PB_TAG}/protobuf-${PB_BARE_VER}.tar.gz"
+              "https://github.com/protocolbuffers/protobuf/releases/download/${PB_TAG}/protobuf-all-${PB_BARE_VER}.tar.gz"
+              "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOBUF_VER}/protobuf-${PROTOBUF_VER}.tar.gz"
+            )
+
+            for url in "${PB_URLS[@]}"; do
+              echo "Trying protobuf URL: $url"
+              if curl -fsSL "$url" -o "$DEPS_SRC/protobuf.tar.gz"; then
+                echo "Downloaded protobuf from: $url"
+                DOWNLOADED=1
+                break
               fi
+            done
 
-              if command -v ninja >/dev/null 2>&1; then
-                GENERATOR="Ninja"
-              else
-                GENERATOR="Unix Makefiles"
-              fi
+            if [ "$DOWNLOADED" -ne 1 ]; then
+              echo "Failed to download protobuf for version ${PROTOBUF_VER} (tag ${PB_TAG})." >&2
+              exit 1
+            fi
 
-              JOBS="$(nproc 2>/dev/null || echo 2)"
-              DEPS_PREFIX="/opt/lpn-deps"
-              DEPS_SRC="/tmp/lpn-deps-src"
-              mkdir -p "$DEPS_SRC" "$DEPS_PREFIX"
+            tar -xzf "$DEPS_SRC/protobuf.tar.gz" -C "$DEPS_SRC"
+            PB_DIR="$(find "$DEPS_SRC" -maxdepth 1 -type d -name "protobuf-*" | head -n 1)"
+            PB_CMAKE_SRC="$PB_DIR"
+            if [ ! -f "$PB_CMAKE_SRC/CMakeLists.txt" ] && [ -f "$PB_DIR/cmake/CMakeLists.txt" ]; then
+              PB_CMAKE_SRC="$PB_DIR/cmake"
+            fi
 
-              # 1. Manually build static ICU with -fPIC and static data packaging
-              if [ ! -f "$DEPS_PREFIX/lib/libicuuc.a" ]; then
-                rm -rf "$DEPS_SRC/icu"*
-                curl -fsSL "https://github.com/unicode-org/icu/archive/refs/tags/${ICU_TAG}.tar.gz" -o "$DEPS_SRC/icu.tar.gz"
-                tar -xzf "$DEPS_SRC/icu.tar.gz" -C "$DEPS_SRC"
-                ICU_ROOT_DIR="$(find "$DEPS_SRC" -maxdepth 1 -type d -name "icu*" | head -n 1)"
-                ICU_SRC_DIR="$ICU_ROOT_DIR/icu4c/source"
-                ICU_BUILD_DIR="$ICU_ROOT_DIR/icu4c/build-lpn"
-                chmod +x "$ICU_SRC_DIR/runConfigureICU" "$ICU_SRC_DIR/configure" "$ICU_SRC_DIR/install-sh" || true
-                mkdir -p "$ICU_BUILD_DIR"
-                pushd "$ICU_BUILD_DIR" >/dev/null
-                CPPFLAGS="-fPIC" CFLAGS="-fPIC" CXXFLAGS="-fPIC" \
-                  ../source/runConfigureICU Linux \
-                  --prefix="$DEPS_PREFIX" \
-                  --enable-static \
-                  --disable-shared \
-                  --with-data-packaging=static
-                make -j "$JOBS"
-                make install
-                popd >/dev/null
-              fi
+            cmake -S "$PB_CMAKE_SRC" -B "$PB_DIR/build-lpn" -G "$GENERATOR" \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_INSTALL_PREFIX="$DEPS_PREFIX" \
+              -DCMAKE_INSTALL_LIBDIR=lib \
+              -DCMAKE_CXX_STANDARD=17 \
+              -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+              -DBUILD_SHARED_LIBS=OFF \
+              -Dprotobuf_BUILD_TESTS=OFF \
+              -Dprotobuf_BUILD_PROTOC_BINARIES=ON \
+              -Dprotobuf_ABSL_PROVIDER=module \
+              -Dabsl_ENABLE_INSTALL=ON
+            cmake --build "$PB_DIR/build-lpn" --target install -j "$JOBS"
+          fi
 
-              # 2. Manually build static protobuf (no gtest/tests) with -fPIC
-              if [ ! -f "$DEPS_PREFIX/lib/libprotobuf.a" ]; then
-                PROTOBUF_VER="${PROTOBUF_VER:-3.21.12}"
-                PB_TAG="v${PROTOBUF_VER}"
-                PB_BARE_VER=""
-                DOWNLOADED=0
+          ICU_INC="$DEPS_PREFIX/include"
+          ICU_LIB_DIR="$DEPS_PREFIX/lib"
+          [ -d "$DEPS_PREFIX/lib64" ] && [ -f "$DEPS_PREFIX/lib64/libicuuc.a" ] && ICU_LIB_DIR="$DEPS_PREFIX/lib64"
 
-                set -u
+          ICU_I18N_LIB="$ICU_LIB_DIR/libicui18n.a"
+          ICU_UC_LIB="$ICU_LIB_DIR/libicuuc.a"
+          ICU_DATA_LIB="$ICU_LIB_DIR/libicudata.a"
+          [ -f "$ICU_DATA_LIB" ] || ICU_DATA_LIB="$ICU_LIB_DIR/libicudt.a"
 
-                if [[ "$PROTOBUF_VER" == 3.* ]] && [ "${PROTOBUF_VER#3.}" != "$PROTOBUF_VER" ]; then
-                  PB_TAG="v${PROTOBUF_VER#3.}"
-                fi
-                PB_BARE_VER="${PB_TAG#v}"
+          WHOLE_ARCHIVE_FLAGS=""
+          ARCHIVE_CANDIDATES=("$ICU_I18N_LIB" "$ICU_UC_LIB" "$ICU_DATA_LIB")
+          for lib_dir in "$DEPS_PREFIX/lib" "$DEPS_PREFIX/lib64"; do
+            [ -f "$lib_dir/libprotobuf.a" ] && ARCHIVE_CANDIDATES+=("$lib_dir/libprotobuf.a")
+            for absl_lib in "$lib_dir"/libabsl_*.a; do
+              [ -f "$absl_lib" ] && ARCHIVE_CANDIDATES+=("$absl_lib")
+            done
+          done
 
-                echo "Using PROTOBUF_VER=${PROTOBUF_VER}, PB_TAG=${PB_TAG}"
+          for arc in "${ARCHIVE_CANDIDATES[@]}"; do
+            if [ -f "$arc" ]; then
+              WHOLE_ARCHIVE_FLAGS="$WHOLE_ARCHIVE_FLAGS -Wl,--whole-archive \"$arc\" -Wl,--no-whole-archive"
+            fi
+          done
 
-                rm -rf "$DEPS_SRC/protobuf"*
-                PB_URLS=(
-                  "https://github.com/protocolbuffers/protobuf/releases/download/${PB_TAG}/protobuf-cpp-${PROTOBUF_VER}.tar.gz"
-                  "https://github.com/protocolbuffers/protobuf/releases/download/${PB_TAG}/protobuf-${PB_BARE_VER}.tar.gz"
-                  "https://github.com/protocolbuffers/protobuf/releases/download/${PB_TAG}/protobuf-all-${PB_BARE_VER}.tar.gz"
-                  "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOBUF_VER}/protobuf-${PROTOBUF_VER}.tar.gz"
-                )
+          VERSION_SCRIPT="/tmp/libphonenumber.map"
+          cat > "$VERSION_SCRIPT" <<'EOF'
+          {
+            global:
+              *phonenumbers*;
+            local:
+              *;
+          };
+          EOF
 
-                for url in "${PB_URLS[@]}"; do
-                  echo "Trying protobuf URL: $url"
-                  if curl -fsSL "$url" -o "$DEPS_SRC/protobuf.tar.gz"; then
-                    echo "Downloaded protobuf from: $url"
-                    DOWNLOADED=1
-                    break
-                  fi
-                done
+          SHARED_LINK_EXTRA="$WHOLE_ARCHIVE_FLAGS"
+          if [ "$HIDE_DEP_SYMBOLS" = "true" ]; then
+            SHARED_LINK_EXTRA="$SHARED_LINK_EXTRA -Wl,--version-script=${VERSION_SCRIPT}"
+          fi
 
-                if [ "$DOWNLOADED" -ne 1 ]; then
-                  echo "Failed to download protobuf for version ${PROTOBUF_VER} (tag ${PB_TAG})." >&2
-                  exit 1
-                fi
+          IFS=";" read -ra CFGS <<< "$CONFIGURATIONS"
+          for raw_cfg in "${CFGS[@]}"; do
+            cfg="$(echo "$raw_cfg" | xargs)"
+            [ -z "$cfg" ] && continue
 
-                tar -xzf "$DEPS_SRC/protobuf.tar.gz" -C "$DEPS_SRC"
-                PB_DIR="$(find "$DEPS_SRC" -maxdepth 1 -type d -name "protobuf-*" | head -n 1)"
-                cmake -S "$PB_DIR" -B "$PB_DIR/build-lpn" -G "$GENERATOR" \
-                  -DCMAKE_BUILD_TYPE=Release \
-                  -DCMAKE_INSTALL_PREFIX="$DEPS_PREFIX" \
-                  -DCMAKE_CXX_STANDARD=17 \
-                  -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
-                  -DBUILD_SHARED_LIBS=OFF \
-                  -Dprotobuf_BUILD_TESTS=OFF \
-                  -Dprotobuf_BUILD_PROTOC_BINARIES=ON \
-                  -Dprotobuf_ABSL_PROVIDER=module \
-                  -Dabsl_ENABLE_INSTALL=ON
-                cmake --build "$PB_DIR/build-lpn" --target install -j "$JOBS"
-              fi
+            build_dir="/work/build-linux-${TARGET_ARCH}-${cfg}"
+            install_dir="/work/install-linux-${TARGET_ARCH}-${cfg}"
+            rm -rf "$build_dir" "$install_dir"
 
-              ICU_INC="$DEPS_PREFIX/include"
-              ICU_I18N_LIB="$DEPS_PREFIX/lib/libicui18n.a"
-              ICU_UC_LIB="$DEPS_PREFIX/lib/libicuuc.a"
-              ICU_DATA_LIB="$DEPS_PREFIX/lib/libicudata.a"
-              [ -f "$ICU_DATA_LIB" ] || ICU_DATA_LIB="$DEPS_PREFIX/lib/libicudt.a"
+            cmake -S /work/external/libphonenumber/cpp -B "$build_dir" -G "$GENERATOR" \
+              -DCMAKE_BUILD_TYPE="$cfg" \
+              -DCMAKE_INSTALL_PREFIX="$install_dir" \
+              -DCMAKE_PREFIX_PATH="$DEPS_PREFIX;$DEPS_PREFIX/lib64" \
+              -DCMAKE_CXX_STANDARD=17 \
+              -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+              -DCMAKE_CXX_FLAGS="-fPIC" \
+              -DCMAKE_C_FLAGS="-fPIC" \
+              -DCMAKE_SHARED_LINKER_FLAGS="$SHARED_LINK_EXTRA" \
+              -DBUILD_SHARED_LIBS=ON \
+              -DBUILD_STATIC_LIBS=OFF \
+              -DBUILD_TESTING=OFF \
+              -DUSE_BOOST=OFF \
+              -DUSE_STDMUTEX=ON \
+              -DICU_I18N_INCLUDE_DIR="$ICU_INC" \
+              -DICU_I18N_LIB="$ICU_I18N_LIB" \
+              -DICU_UC_INCLUDE_DIR="$ICU_INC" \
+              -DICU_UC_LIB="$ICU_UC_LIB"
 
-              # Collect static archives to bundle into libphonenumber.so
-              WHOLE_ARCHIVE_FLAGS=""
-              ARCHIVE_CANDIDATES=("$ICU_I18N_LIB" "$ICU_UC_LIB" "$ICU_DATA_LIB" "$DEPS_PREFIX/lib/libprotobuf.a")
-              for absl_lib in "$DEPS_PREFIX"/lib/libabsl_*.a; do
-                [ -f "$absl_lib" ] && ARCHIVE_CANDIDATES+=("$absl_lib")
-              done
+            cmake --build "$build_dir" --target install -j "$JOBS"
 
-              for arc in "${ARCHIVE_CANDIDATES[@]}"; do
-                if [ -f "$arc" ]; then
-                  WHOLE_ARCHIVE_FLAGS="$WHOLE_ARCHIVE_FLAGS -Wl,--whole-archive \"$arc\" -Wl,--no-whole-archive"
-                fi
-              done
+            SO_PATH="$(find "$install_dir" -name "libphonenumber.so*" -type f | head -n 1)"
+            if [ -n "$SO_PATH" ]; then
+              echo "=== Built shared library: $SO_PATH ==="
+              ldd "$SO_PATH" || true
+            fi
 
-              VERSION_SCRIPT="/tmp/libphonenumber.map"
-              cat > "$VERSION_SCRIPT" <<'\''EOF'\''
-              {
-                global:
-                  *phonenumbers*;
-                local:
-                  *;
-              };
-              EOF
-
-              SHARED_LINK_EXTRA="$WHOLE_ARCHIVE_FLAGS"
-              if [ "$HIDE_DEP_SYMBOLS" = "true" ]; then
-                SHARED_LINK_EXTRA="$SHARED_LINK_EXTRA -Wl,--version-script=${VERSION_SCRIPT}"
-              fi
-
-              IFS=";" read -ra CFGS <<< "$CONFIGURATIONS"
-              for raw_cfg in "${CFGS[@]}"; do
-                cfg="$(echo "$raw_cfg" | xargs)"
-                [ -z "$cfg" ] && continue
-
-                build_dir="/work/build-linux-${TARGET_ARCH}-${cfg}"
-                install_dir="/work/install-linux-${TARGET_ARCH}-${cfg}"
-                rm -rf "$build_dir" "$install_dir"
-
-                cmake -S /work/external/libphonenumber/cpp -B "$build_dir" -G "$GENERATOR" \
-                  -DCMAKE_BUILD_TYPE="$cfg" \
-                  -DCMAKE_INSTALL_PREFIX="$install_dir" \
-                  -DCMAKE_PREFIX_PATH="$DEPS_PREFIX" \
-                  -DCMAKE_CXX_STANDARD=17 \
-                  -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
-                  -DCMAKE_CXX_FLAGS="-fPIC" \
-                  -DCMAKE_C_FLAGS="-fPIC" \
-                  -DCMAKE_SHARED_LINKER_FLAGS="$SHARED_LINK_EXTRA" \
-                  -DBUILD_SHARED_LIBS=ON \
-                  -DBUILD_STATIC_LIBS=OFF \
-                  -DBUILD_TESTING=OFF \
-                  -DUSE_BOOST=OFF \
-                  -DUSE_STDMUTEX=ON \
-                  -DICU_I18N_INCLUDE_DIR="$ICU_INC" \
-                  -DICU_I18N_LIB="$ICU_I18N_LIB" \
-                  -DICU_UC_INCLUDE_DIR="$ICU_INC" \
-                  -DICU_UC_LIB="$ICU_UC_LIB"
-
-                cmake --build "$build_dir" --target install -j "$JOBS"
-
-                SO_PATH="$(find "$install_dir" -name "libphonenumber.so*" -type f | head -n 1)"
-                if [ -n "$SO_PATH" ]; then
-                  echo "=== Built shared library: $SO_PATH ==="
-                  ldd "$SO_PATH" || true
-                  echo "=== Sample exported phonenumbers symbols ==="
-                  nm -D --defined-only -C "$SO_PATH" | grep -i "phonenumbers" | head -n 30 || true
-                  echo "=== Check for leaked protobuf/abseil symbols ==="
-                  nm -D --defined-only -C "$SO_PATH" | grep -E "google::protobuf|absl::" | head -n 20 || echo "No protobuf/abseil symbols exported."
-                fi
-
-                rm -rf "$build_dir"
-              done
-            '
+            rm -rf "$build_dir"
+          done
+          INNER_SCRIPT
 
       - name: Upload Artifacts (${{ matrix.arch }})
         uses: actions/upload-artifact@v4
