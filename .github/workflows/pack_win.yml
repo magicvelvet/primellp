@@ -1,4 +1,4 @@
-name: Pack for Windows
+name: Pack for Windows (Static Deps DLL)
 
 on:
   workflow_dispatch:
@@ -28,6 +28,29 @@ on:
         required: true
         default: "Release"
         type: string
+      protobuf_version:
+        description: "Protobuf release tag without leading v (e.g. 3.21.12 or 29.3)"
+        required: true
+        default: "3.21.12"
+        type: string
+      abseil_version:
+        description: "Abseil release tag (e.g. 20220623.1)"
+        required: true
+        default: "20220623.1"
+        type: string
+      icu_tag:
+        description: "ICU release tag (e.g. release-74-2)"
+        required: true
+        default: "release-74-2"
+        type: string
+      win7_target:
+        description: "Set Windows 7 target macros (_WIN32_WINNT=0x0601, WINVER=0x0601) and inspect DLL imports"
+        required: true
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
 
 jobs:
   prepare:
@@ -51,24 +74,24 @@ jobs:
                 @{
                   arch = "x86"
                   cmake_arch = "Win32"
-                  vcpkg_arch = "x86"
-                  vcpkg_triplet = "x86-windows-static-md"
+                  toolset = ""
+                  skip_ctest = "false"
                 }
               }
               "x64" {
                 @{
                   arch = "x64"
                   cmake_arch = "x64"
-                  vcpkg_arch = "x64"
-                  vcpkg_triplet = "x64-windows-static-md"
+                  toolset = ""
+                  skip_ctest = "false"
                 }
               }
               "ARM64" {
                 @{
                   arch = "ARM64"
                   cmake_arch = "ARM64"
-                  vcpkg_arch = "arm64"
-                  vcpkg_triplet = "arm64-windows-static-md"
+                  toolset = ""
+                  skip_ctest = "true"
                 }
               }
             }
@@ -98,139 +121,307 @@ jobs:
           path: external/libphonenumber
           fetch-depth: 1
 
-      - name: Install static dependencies with dynamic CRT via vcpkg (without Boost)
+      - name: Build Static ICU, Abseil, and Protobuf (${{ matrix.arch }})
         shell: pwsh
         run: |
-          $vcpkgRoot = "$env:VCPKG_INSTALLATION_ROOT"
-          if (-not $vcpkgRoot -or -not (Test-Path "$vcpkgRoot\vcpkg.exe")) {
-            $vcpkgRoot = "C:\vcpkg"
-            git clone https://github.com/microsoft/vcpkg.git $vcpkgRoot
-            & "$vcpkgRoot\bootstrap-vcpkg.bat" -disableMetrics
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $ErrorActionPreference = "Stop"
+
+          $arch = $env:TARGET_ARCH
+          $cmakeArch = $env:CMAKE_ARCH
+          $toolset = $env:TOOLSET
+          $win7Target = $env:WIN7_TARGET
+          $configs = "${{ inputs.configurations }}".Split(";", [System.StringSplitOptions]::RemoveEmptyEntries)
+
+          $srcRoot = "$($env:RUNNER_TEMP)\lpn-src-$arch"
+          New-Item -ItemType Directory -Path $srcRoot -Force | Out-Null
+
+          # Download ICU
+          $icuArchive = Join-Path $srcRoot "icu.zip"
+          $icuUrl = "https://github.com/unicode-org/icu/archive/refs/tags/${{ inputs.icu_tag }}.zip"
+          if (-not (Test-Path $icuArchive)) {
+            Invoke-WebRequest -Uri $icuUrl -OutFile $icuArchive
           }
-
-          $triplet = $env:VCPKG_TRIPLET
-          $vcpkgArch = $env:VCPKG_ARCH
-          $overlayDir = "$($env:RUNNER_TEMP)\vcpkg-overlay-triplets"
-          New-Item -ItemType Directory -Path $overlayDir -Force | Out-Null
-
-          $tripletFile = Join-Path $overlayDir "$triplet.cmake"
-          @"
-          set(VCPKG_TARGET_ARCHITECTURE $vcpkgArch)
-          set(VCPKG_CRT_LINKAGE dynamic)
-          set(VCPKG_LIBRARY_LINKAGE static)
-          "@ | Set-Content -Path $tripletFile -Encoding ASCII
-
-          & "$vcpkgRoot\vcpkg.exe" install `
-            "protobuf:$triplet" `
-            "icu:$triplet" `
-            "gtest:$triplet" `
-            "dirent:$triplet" `
-            "--overlay-triplets=$overlayDir"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          $installedList = & "$vcpkgRoot\vcpkg.exe" list
-          if ($installedList -match "^boost") {
-            Write-Error "Boost was installed by vcpkg! Check dependency resolution."
-            exit 1
+          $icuExtractDir = Join-Path $srcRoot "icu-src"
+          if (-not (Test-Path $icuExtractDir)) {
+            Expand-Archive -Path $icuArchive -DestinationPath $icuExtractDir -Force
           }
+          $icuSource = Get-ChildItem -Path $icuExtractDir -Directory | Select-Object -First 1
+          $icuCmakeSrc = Join-Path $icuSource.FullName "icu4c\source"
 
-          $escapedTriplet = [regex]::Escape($triplet)
-          foreach ($pkg in @("protobuf", "icu", "gtest", "dirent")) {
-            $escapedPkg = [regex]::Escape($pkg)
-            if (-not ($installedList -match "^\s*${escapedPkg}:${escapedTriplet}\b")) {
-              Write-Error "Expected package '$($pkg):$($triplet)' was not found in vcpkg list."
-              exit 1
+          # Download Abseil
+          $abslVer = "${{ inputs.abseil_version }}"
+          $abslArchive = Join-Path $srcRoot "abseil-$abslVer.zip"
+          $abslUrl = "https://github.com/abseil/abseil-cpp/archive/refs/tags/${abslVer}.zip"
+          if (-not (Test-Path $abslArchive)) {
+            Invoke-WebRequest -Uri $abslUrl -OutFile $abslArchive
+          }
+          $abslExtractDir = Join-Path $srcRoot "absl-src"
+          if (-not (Test-Path $abslExtractDir)) {
+            Expand-Archive -Path $abslArchive -DestinationPath $abslExtractDir -Force
+          }
+          $abslSource = Get-ChildItem -Path $abslExtractDir -Directory | Select-Object -First 1
+
+          # Download Protobuf
+          $pbVer = "${{ inputs.protobuf_version }}"
+          $pbTag = if ($pbVer -match '^3\.(\d+\.\d+)$') { "v$($Matches[1])" } else { "v$pbVer" }
+          $pbBare = $pbTag.TrimStart('v')
+          $pbArchive = Join-Path $srcRoot "protobuf-$pbVer.zip"
+          $pbExtractDir = Join-Path $srcRoot "pb-src"
+
+          if (-not (Test-Path $pbArchive)) {
+            $pbUrls = @(
+              "https://github.com/protocolbuffers/protobuf/releases/download/$pbTag/protobuf-cpp-$pbVer.zip",
+              "https://github.com/protocolbuffers/protobuf/releases/download/$pbTag/protobuf-$pbBare.zip",
+              "https://github.com/protocolbuffers/protobuf/releases/download/$pbTag/protobuf-all-$pbBare.zip",
+              "https://github.com/protocolbuffers/protobuf/releases/download/v$pbVer/protobuf-$pbVer.zip"
+            )
+            $downloaded = $false
+            foreach ($url in $pbUrls) {
+              try {
+                Write-Host "Trying protobuf URL: $url"
+                Invoke-WebRequest -Uri $url -OutFile $pbArchive
+                $downloaded = $true
+                break
+              } catch {
+                Write-Host "Failed: $url"
+              }
+            }
+            if (-not $downloaded) {
+              throw "Failed to download protobuf $pbVer"
             }
           }
 
-          $tripletDir = "$vcpkgRoot\installed\$triplet"
-          if (-not (Test-Path "$tripletDir\include\dirent.h")) {
-            Write-Error "Missing dirent.h in '$tripletDir\include'."
-            exit 1
+          if (-not (Test-Path $pbExtractDir)) {
+            Expand-Archive -Path $pbArchive -DestinationPath $pbExtractDir -Force
+          }
+          $pbTop = Get-ChildItem -Path $pbExtractDir -Directory | Select-Object -First 1
+          $pbCmakeSrc = $pbTop.FullName
+          if (-not (Test-Path (Join-Path $pbCmakeSrc "CMakeLists.txt")) -and (Test-Path (Join-Path $pbTop.FullName "cmake\CMakeLists.txt"))) {
+            $pbCmakeSrc = Join-Path $pbTop.FullName "cmake"
           }
 
-          "VCPKG_ROOT=$vcpkgRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "VCPKG_OVERLAY_TRIPLETS=$overlayDir" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "VCPKG_INSTALLED_TRIPLET_DIR=$tripletDir" | Out-File -FilePath $env:GITHUB_ENV -Append
-        env:
-          VCPKG_TRIPLET: ${{ matrix.vcpkg_triplet }}
-          VCPKG_ARCH: ${{ matrix.vcpkg_arch }}
-
-      - name: Configure CMake (${{ matrix.arch }})
-        shell: pwsh
-        run: |
-          $srcDir = "$($env:GITHUB_WORKSPACE)\external\libphonenumber\cpp"
-          $buildDir = "$($env:GITHUB_WORKSPACE)\build-$($env:TARGET_ARCH)"
-          $installDir = "$($env:GITHUB_WORKSPACE)\install-$($env:TARGET_ARCH)"
-          $tripletDir = $env:VCPKG_INSTALLED_TRIPLET_DIR
-
-          if (Test-Path $buildDir) {
-            Remove-Item $buildDir -Recurse -Force
+          $commonDefs = "/DWIN32_LEAN_AND_MEAN /DNOMINMAX"
+          if ($win7Target -eq "true") {
+            $commonDefs = "$commonDefs /D_WIN32_WINNT=0x0601 /DWINVER=0x0601"
           }
 
-          $icuIncludeDir = "$tripletDir\include"
-          $icuI18nLib = "$tripletDir\lib\icuin.lib"
-          $icuUcLib = "$tripletDir\lib\icuuc.lib"
+          foreach ($rawCfg in $configs) {
+            $cfg = $rawCfg.Trim()
+            if ([string]::IsNullOrWhiteSpace($cfg)) { continue }
 
-          cmake -S $srcDir -B $buildDir `
-            -G "Visual Studio 17 2022" `
-            -A "$($env:CMAKE_ARCH)" `
-            -DCMAKE_INSTALL_PREFIX="$installDir" `
-            -DCMAKE_TOOLCHAIN_FILE="$($env:VCPKG_ROOT)\scripts\buildsystems\vcpkg.cmake" `
-            -DVCPKG_OVERLAY_TRIPLETS="$($env:VCPKG_OVERLAY_TRIPLETS)" `
-            -DVCPKG_TARGET_TRIPLET="$($env:VCPKG_TRIPLET)" `
-            -DCMAKE_MSVC_RUNTIME_LIBRARY='MultiThreadedDLL$<$<CONFIG:Debug>:DebugDLL>' `
-            -DCMAKE_C_FLAGS_RELEASE="/MD" `
-            -DCMAKE_CXX_FLAGS_RELEASE="/MD" `
-            -DCMAKE_C_FLAGS_DEBUG="/MDd" `
-            -DCMAKE_CXX_FLAGS_DEBUG="/MDd" `
-            -DCMAKE_PREFIX_PATH="$tripletDir" `
-            -DICU_ROOT="$tripletDir" `
-            -DICU_I18N_INCLUDE_DIR="$icuIncludeDir" `
-            -DICU_I18N_LIB="$icuI18nLib" `
-            -DICU_UC_INCLUDE_DIR="$icuIncludeDir" `
-            -DICU_UC_LIB="$icuUcLib" `
-            -DUSE_BOOST=OFF `
-            -DUSE_STDMUTEX=ON `
-            -DBUILD_SHARED_LIBS=ON `
-            -DCMAKE_WINDOWS_EXPORT_ALL_SYMBOLS=ON
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $depsPrefix = "$($env:RUNNER_TEMP)\lpn-deps-$arch-$cfg"
+            New-Item -ItemType Directory -Path $depsPrefix -Force | Out-Null
+
+            $crtFlag = if ($cfg -eq "Debug") { "/MDd" } else { "/MD" }
+            $msvcRuntime = if ($cfg -eq "Debug") { "MultiThreadedDebugDLL" } else { "MultiThreadedDLL" }
+
+            # 1. Static ICU (if CMakeLists.txt is present in icu4c/source)
+            if (Test-Path (Join-Path $icuCmakeSrc "CMakeLists.txt")) {
+              $icuBuild = Join-Path $srcRoot "build-icu-$arch-$cfg"
+              if (Test-Path $icuBuild) { Remove-Item $icuBuild -Recurse -Force }
+
+              $icuArgs = @(
+                "-S", $icuCmakeSrc,
+                "-B", $icuBuild,
+                "-G", "Visual Studio 17 2022",
+                "-A", $cmakeArch,
+                "-DCMAKE_INSTALL_PREFIX=$depsPrefix",
+                "-DCMAKE_MSVC_RUNTIME_LIBRARY=$msvcRuntime",
+                "-DCMAKE_C_FLAGS=$crtFlag $commonDefs",
+                "-DCMAKE_CXX_FLAGS=$crtFlag $commonDefs",
+                "-DBUILD_SHARED_LIBS=OFF"
+              )
+              if (-not [string]::IsNullOrWhiteSpace($toolset)) { $icuArgs += @("-T", $toolset) }
+              cmake @icuArgs
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+              cmake --build $icuBuild --config $cfg --target install --parallel 2
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            } else {
+              throw "ICU release '${{ inputs.icu_tag }}' does not include CMakeLists.txt in icu4c/source; choose an ICU version with CMake support or pre-stage static ICU."
+            }
+
+            # 2. Static Abseil
+            $abslBuild = Join-Path $srcRoot "build-absl-$arch-$cfg"
+            if (Test-Path $abslBuild) { Remove-Item $abslBuild -Recurse -Force }
+
+            $abslArgs = @(
+              "-S", $abslSource.FullName,
+              "-B", $abslBuild,
+              "-G", "Visual Studio 17 2022",
+              "-A", $cmakeArch,
+              "-DCMAKE_INSTALL_PREFIX=$depsPrefix",
+              "-DCMAKE_CXX_STANDARD=17",
+              "-DABSL_PROPAGATE_CXX_STD=ON",
+              "-DCMAKE_MSVC_RUNTIME_LIBRARY=$msvcRuntime",
+              "-DCMAKE_C_FLAGS=$crtFlag $commonDefs",
+              "-DCMAKE_CXX_FLAGS=$crtFlag $commonDefs",
+              "-DBUILD_SHARED_LIBS=OFF",
+              "-DABSL_BUILD_TESTING=OFF"
+            )
+            if (-not [string]::IsNullOrWhiteSpace($toolset)) { $abslArgs += @("-T", $toolset) }
+            cmake @abslArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            cmake --build $abslBuild --config $cfg --target install --parallel 2
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            # 3. Static Protobuf
+            $pbBuild = Join-Path $srcRoot "build-pb-$arch-$cfg"
+            if (Test-Path $pbBuild) { Remove-Item $pbBuild -Recurse -Force }
+
+            $pbArgs = @(
+              "-S", $pbCmakeSrc,
+              "-B", $pbBuild,
+              "-G", "Visual Studio 17 2022",
+              "-A", $cmakeArch,
+              "-DCMAKE_INSTALL_PREFIX=$depsPrefix",
+              "-DCMAKE_PREFIX_PATH=$depsPrefix",
+              "-DCMAKE_CXX_STANDARD=17",
+              "-DCMAKE_MSVC_RUNTIME_LIBRARY=$msvcRuntime",
+              "-DCMAKE_C_FLAGS=$crtFlag $commonDefs",
+              "-DCMAKE_CXX_FLAGS=$crtFlag $commonDefs",
+              "-DBUILD_SHARED_LIBS=OFF",
+              "-Dprotobuf_BUILD_TESTS=OFF",
+              "-Dprotobuf_BUILD_PROTOC_BINARIES=ON",
+              "-Dprotobuf_ABSL_PROVIDER=package"
+            )
+            if (-not [string]::IsNullOrWhiteSpace($toolset)) { $pbArgs += @("-T", $toolset) }
+            cmake @pbArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            cmake --build $pbBuild --config $cfg --target install --parallel 2
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
         env:
           TARGET_ARCH: ${{ matrix.arch }}
           CMAKE_ARCH: ${{ matrix.cmake_arch }}
-          VCPKG_TRIPLET: ${{ matrix.vcpkg_triplet }}
+          TOOLSET: ${{ matrix.toolset }}
+          WIN7_TARGET: ${{ inputs.win7_target }}
 
-      - name: Build, Test, and Install (${{ matrix.arch }})
+      - name: Configure, Build, and Install libphonenumber DLL (${{ matrix.arch }})
         shell: pwsh
         run: |
-          $buildDir = "$($env:GITHUB_WORKSPACE)\build-$($env:TARGET_ARCH)"
+          $ErrorActionPreference = "Stop"
+
+          $arch = $env:TARGET_ARCH
+          $cmakeArch = $env:CMAKE_ARCH
+          $toolset = $env:TOOLSET
+          $win7Target = $env:WIN7_TARGET
+          $skipCtest = $env:SKIP_CTEST -eq "true"
+          $srcDir = "$($env:GITHUB_WORKSPACE)\external\libphonenumber\cpp"
           $configs = "${{ inputs.configurations }}".Split(";", [System.StringSplitOptions]::RemoveEmptyEntries)
 
-          foreach ($cfg in $configs) {
-            $trimmed = $cfg.Trim()
-            Write-Host "Building configuration: $trimmed"
-            cmake --build $buildDir --config $trimmed --parallel 2
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $commonDefs = "/DWIN32_LEAN_AND_MEAN /DNOMINMAX"
+          if ($win7Target -eq "true") {
+            $commonDefs = "$commonDefs /D_WIN32_WINNT=0x0601 /DWINVER=0x0601"
+          }
 
-            if ($env:TARGET_ARCH -eq "ARM64") {
-              Write-Host "Skipping ctest for ARM64 on x64 runner ($env:RUNNER_ARCH)."
-            } else {
-              Write-Host "Running tests for configuration: $trimmed"
-              ctest --test-dir $buildDir -C $trimmed --output-on-failure
-              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($rawCfg in $configs) {
+            $cfg = $rawCfg.Trim()
+            if ([string]::IsNullOrWhiteSpace($cfg)) { continue }
+
+            $depsPrefix = "$($env:RUNNER_TEMP)\lpn-deps-$arch-$cfg"
+            $buildDir = "$($env:GITHUB_WORKSPACE)\build-win-$arch-$cfg"
+            $installDir = "$($env:GITHUB_WORKSPACE)\install-win-$arch-$cfg"
+
+            if (Test-Path $buildDir) { Remove-Item $buildDir -Recurse -Force }
+            if (Test-Path $installDir) { Remove-Item $installDir -Recurse -Force }
+
+            $crtFlag = if ($cfg -eq "Debug") { "/MDd" } else { "/MD" }
+            $msvcRuntime = if ($cfg -eq "Debug") { "MultiThreadedDebugDLL" } else { "MultiThreadedDLL" }
+
+            $libDir = Join-Path $depsPrefix "lib"
+            $incDir = Join-Path $depsPrefix "include"
+
+            $icuI18nLib = Join-Path $libDir "icuin.lib"
+            if (-not (Test-Path $icuI18nLib)) { $icuI18nLib = Join-Path $libDir "icuind.lib" }
+            $icuUcLib = Join-Path $libDir "icuuc.lib"
+            if (-not (Test-Path $icuUcLib)) { $icuUcLib = Join-Path $libDir "icuucd.lib" }
+
+            $wholeArchiveFlags = @()
+            $staticLibs = Get-ChildItem -Path $libDir -Filter "*.lib" -ErrorAction SilentlyContinue |
+              Where-Object { $_.Name -notlike "absl_test*" -and $_.Name -notlike "gmock*" -and $_.Name -notlike "gtest*" }
+
+            foreach ($lib in $staticLibs) {
+              $wholeArchiveFlags += "/WHOLEARCHIVE:$($lib.FullName)"
+            }
+            $sharedLinkFlags = ($wholeArchiveFlags -join " ")
+
+            $abslConfigPath = Get-ChildItem -Path $depsPrefix -Filter "abslConfig.cmake" -Recurse -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+            $abslDirArgs = @()
+            if ($abslConfigPath) {
+              $abslDirArgs = @("-Dabsl_DIR=$($abslConfigPath.Directory.FullName)")
             }
 
-            Write-Host "Installing configuration: $trimmed"
-            cmake --build $buildDir --config $trimmed --target install --parallel 2
+            $cmakeArgs = @(
+              "-S", $srcDir,
+              "-B", $buildDir,
+              "-G", "Visual Studio 17 2022",
+              "-A", $cmakeArch,
+              "-DCMAKE_INSTALL_PREFIX=$installDir",
+              "-DCMAKE_PREFIX_PATH=$depsPrefix",
+              "-DCMAKE_CXX_STANDARD=17",
+              "-DABSL_PROPAGATE_CXX_STD=ON",
+              "-DCMAKE_MSVC_RUNTIME_LIBRARY=$msvcRuntime",
+              "-DCMAKE_C_FLAGS=$crtFlag $commonDefs",
+              "-DCMAKE_CXX_FLAGS=$crtFlag $commonDefs",
+              "-DCMAKE_SHARED_LINKER_FLAGS=$sharedLinkFlags",
+              "-DBUILD_SHARED_LIBS=ON",
+              "-DBUILD_STATIC_LIBS=OFF",
+              "-DUSE_BOOST=OFF",
+              "-DUSE_STDMUTEX=ON",
+              "-DICU_ROOT=$depsPrefix",
+              "-DICU_I18N_INCLUDE_DIR=$incDir",
+              "-DICU_I18N_LIB=$icuI18nLib",
+              "-DICU_UC_INCLUDE_DIR=$incDir",
+              "-DICU_UC_LIB=$icuUcLib"
+            ) + $abslDirArgs
+
+            if (-not [string]::IsNullOrWhiteSpace($toolset)) {
+              $cmakeArgs += @("-T", $toolset)
+            }
+
+            cmake @cmakeArgs
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            Write-Host "Building $arch ($cfg)..."
+            cmake --build $buildDir --config $cfg --parallel 2
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            if (-not $skipCtest) {
+              Write-Host "Running ctest for $arch ($cfg)..."
+              ctest --test-dir $buildDir -C $cfg --output-on-failure
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            } else {
+              Write-Host "Skipping ctest for $arch on x64 runner."
+            }
+
+            Write-Host "Installing $arch ($cfg)..."
+            cmake --build $buildDir --config $cfg --target install --parallel 2
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            $builtDlls = Get-ChildItem -Path $installDir -Filter "*.dll" -Recurse -ErrorAction SilentlyContinue
+            foreach ($dll in $builtDlls) {
+              Write-Host "=== Dependents for $($dll.FullName) ==="
+              & dumpbin /dependents $dll.FullName
+              if ($win7Target -eq "true") {
+                Write-Host "=== Win8+ API scan (best-effort heuristic) for $($dll.FullName) ==="
+                & dumpbin /imports $dll.FullName | Select-String -Pattern "GetSystemTimePreciseAsFileTime|InitializeSRWLock|AcquireSRWLock|CreateFile2|GetTickCount64"
+              }
+            }
           }
         env:
           TARGET_ARCH: ${{ matrix.arch }}
+          CMAKE_ARCH: ${{ matrix.cmake_arch }}
+          TOOLSET: ${{ matrix.toolset }}
+          WIN7_TARGET: ${{ inputs.win7_target }}
+          SKIP_CTEST: ${{ matrix.skip_ctest }}
 
       - name: Upload Artifacts (${{ matrix.arch }})
         uses: actions/upload-artifact@v4
         with:
           name: libphonenumber-win-${{ matrix.arch }}-${{ inputs.configurations }}
-          path: install-${{ matrix.arch }}/
+          path: install-win-${{ matrix.arch }}-*/
           if-no-files-found: error
