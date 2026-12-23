@@ -168,11 +168,15 @@ jobs:
 
               # 1. Manually build static ICU with -fPIC and static data packaging
               if [ ! -f "$DEPS_PREFIX/lib/libicuuc.a" ]; then
+                rm -rf "$DEPS_SRC/icu"*
                 curl -fsSL "https://github.com/unicode-org/icu/archive/refs/tags/${ICU_TAG}.tar.gz" -o "$DEPS_SRC/icu.tar.gz"
                 tar -xzf "$DEPS_SRC/icu.tar.gz" -C "$DEPS_SRC"
-                ICU_DIR="$(find "$DEPS_SRC" -maxdepth 1 -type d -name "icu*" | head -n 1)"
-                mkdir -p "$ICU_DIR/build-lpn"
-                pushd "$ICU_DIR/build-lpn" >/dev/null
+                ICU_ROOT_DIR="$(find "$DEPS_SRC" -maxdepth 1 -type d -name "icu*" | head -n 1)"
+                ICU_SRC_DIR="$ICU_ROOT_DIR/icu4c/source"
+                ICU_BUILD_DIR="$ICU_ROOT_DIR/icu4c/build-lpn"
+                chmod +x "$ICU_SRC_DIR/runConfigureICU" "$ICU_SRC_DIR/configure" "$ICU_SRC_DIR/install-sh" || true
+                mkdir -p "$ICU_BUILD_DIR"
+                pushd "$ICU_BUILD_DIR" >/dev/null
                 CPPFLAGS="-fPIC" CFLAGS="-fPIC" CXXFLAGS="-fPIC" \
                   ../source/runConfigureICU Linux \
                   --prefix="$DEPS_PREFIX" \
