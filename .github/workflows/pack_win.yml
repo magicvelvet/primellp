@@ -684,6 +684,50 @@ jobs:
               cmake --build $buildDir --config $cfg --target phonenumber-shared --verbose --parallel 1
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+              # Export phonenumbers@i18n symbols from phonenumber-shared so geocoding-shared can link phonenumber.lib
+              $phoneImplib = Join-Path $buildDir "$cfg\phonenumber.lib"
+              $defFile = Join-Path $buildDir "$cfg\phonenumber_exports.def"
+              if ((Test-Path $phoneImplib) -and (Get-Command "dumpbin" -ErrorAction SilentlyContinue)) {
+                $symLines = & dumpbin /symbols $phoneImplib 2>$null
+                $exportedSyms = [System.Collections.Generic.HashSet[string]]::new()
+                foreach ($line in $symLines) {
+                  if ($line -match "External\s+\|\s+(\S+)") {
+                    $sym = $Matches[1]
+                    if ($sym -match "phonenumbers@i18n" -and $sym -notmatch "^__imp_") {
+                      [void]$exportedSyms.Add($sym)
+                    }
+                  }
+                }
+                if ($exportedSyms.Count -gt 0) {
+                  @("LIBRARY libphonenumber", "EXPORTS") + ($exportedSyms | Sort-Object) | Out-File -FilePath $defFile -Encoding ASCII
+                  Write-Host "Generated $($exportedSyms.Count) exports in $defFile; relinking phonenumber-shared..."
+                  $exportLinkFlags = "$sharedLinkFlags /DEF:`"$defFile`""
+                  cmake $srcDir -B $buildDir -DCMAKE_SHARED_LINKER_FLAGS="$exportLinkFlags" | Out-Null
+                  cmake --build $buildDir --config $cfg --target phonenumber-shared --verbose --parallel 1
+                  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                }
+              }
+
+              # Ensure geocoding-shared links phonenumber.lib
+              $geoVcxproj = Join-Path $buildDir "geocoding-shared.vcxproj"
+              if ((Test-Path $geoVcxproj) -and (Test-Path $phoneImplib)) {
+                [xml]$geoXml = Get-Content -Path $geoVcxproj
+                $geoNs = $geoXml.DocumentElement.NamespaceURI
+                $geoMgr = New-Object System.Xml.XmlNamespaceManager($geoXml.NameTable)
+                $geoMgr.AddNamespace("ms", $geoNs)
+                $linkNodes = $geoXml.SelectNodes("//ms:ItemDefinitionGroup/ms:Link/ms:AdditionalDependencies", $geoMgr)
+                $geoModified = $false
+                foreach ($ln in $linkNodes) {
+                  if ($ln.InnerText -notmatch "phonenumber\.lib") {
+                    $ln.InnerText = "$phoneImplib;%($ln.InnerText)"
+                    $geoModified = $true
+                  }
+                }
+                if ($geoModified) {
+                  $geoXml.Save($geoVcxproj)
+                }
+              }
+
               Write-Host "Building geocoding and geocoding-shared serially ($arch, $cfg)..."
               cmake --build $buildDir --config $cfg --target geocoding --verbose --parallel 1
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
