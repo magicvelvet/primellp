@@ -51,21 +51,24 @@ jobs:
                 @{
                   arch = "x86"
                   cmake_arch = "Win32"
-                  vcpkg_triplet = "x86-windows-static"
+                  vcpkg_arch = "x86"
+                  vcpkg_triplet = "x86-windows-static-md"
                 }
               }
               "x64" {
                 @{
                   arch = "x64"
                   cmake_arch = "x64"
-                  vcpkg_triplet = "x64-windows-static"
+                  vcpkg_arch = "x64"
+                  vcpkg_triplet = "x64-windows-static-md"
                 }
               }
               "ARM64" {
                 @{
                   arch = "ARM64"
                   cmake_arch = "ARM64"
-                  vcpkg_triplet = "arm64-windows-static"
+                  vcpkg_arch = "arm64"
+                  vcpkg_triplet = "arm64-windows-static-md"
                 }
               }
             }
@@ -95,7 +98,7 @@ jobs:
           path: external/libphonenumber
           fetch-depth: 1
 
-      - name: Install static dependencies via vcpkg (without Boost)
+      - name: Install static dependencies with dynamic CRT via vcpkg (without Boost)
         shell: pwsh
         run: |
           $vcpkgRoot = "$env:VCPKG_INSTALLATION_ROOT"
@@ -107,11 +110,23 @@ jobs:
           }
 
           $triplet = $env:VCPKG_TRIPLET
+          $vcpkgArch = $env:VCPKG_ARCH
+          $overlayDir = "$($env:RUNNER_TEMP)\vcpkg-overlay-triplets"
+          New-Item -ItemType Directory -Path $overlayDir -Force | Out-Null
+
+          $tripletFile = Join-Path $overlayDir "$triplet.cmake"
+          @"
+          set(VCPKG_TARGET_ARCHITECTURE $vcpkgArch)
+          set(VCPKG_CRT_LINKAGE dynamic)
+          set(VCPKG_LIBRARY_LINKAGE static)
+          "@ | Set-Content -Path $tripletFile -Encoding ASCII
+
           & "$vcpkgRoot\vcpkg.exe" install `
             "protobuf:$triplet" `
             "icu:$triplet" `
             "gtest:$triplet" `
-            "dirent:$triplet"
+            "dirent:$triplet" `
+            "--overlay-triplets=$overlayDir"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $installedList = & "$vcpkgRoot\vcpkg.exe" list
@@ -136,9 +151,11 @@ jobs:
           }
 
           "VCPKG_ROOT=$vcpkgRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "VCPKG_OVERLAY_TRIPLETS=$overlayDir" | Out-File -FilePath $env:GITHUB_ENV -Append
           "VCPKG_INSTALLED_TRIPLET_DIR=$tripletDir" | Out-File -FilePath $env:GITHUB_ENV -Append
         env:
           VCPKG_TRIPLET: ${{ matrix.vcpkg_triplet }}
+          VCPKG_ARCH: ${{ matrix.vcpkg_arch }}
 
       - name: Configure CMake (${{ matrix.arch }})
         shell: pwsh
@@ -161,8 +178,13 @@ jobs:
             -A "$($env:CMAKE_ARCH)" `
             -DCMAKE_INSTALL_PREFIX="$installDir" `
             -DCMAKE_TOOLCHAIN_FILE="$($env:VCPKG_ROOT)\scripts\buildsystems\vcpkg.cmake" `
+            -DVCPKG_OVERLAY_TRIPLETS="$($env:VCPKG_OVERLAY_TRIPLETS)" `
             -DVCPKG_TARGET_TRIPLET="$($env:VCPKG_TRIPLET)" `
-            -DCMAKE_MSVC_RUNTIME_LIBRARY='MultiThreaded$<$<CONFIG:Debug>:Debug>' `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY='MultiThreadedDLL$<$<CONFIG:Debug>:DebugDLL>' `
+            -DCMAKE_C_FLAGS_RELEASE="/MD" `
+            -DCMAKE_CXX_FLAGS_RELEASE="/MD" `
+            -DCMAKE_C_FLAGS_DEBUG="/MDd" `
+            -DCMAKE_CXX_FLAGS_DEBUG="/MDd" `
             -DCMAKE_PREFIX_PATH="$tripletDir" `
             -DICU_ROOT="$tripletDir" `
             -DICU_I18N_INCLUDE_DIR="$icuIncludeDir" `
