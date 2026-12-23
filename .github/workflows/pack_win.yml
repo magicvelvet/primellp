@@ -132,21 +132,46 @@ jobs:
           $win7Target = $env:WIN7_TARGET
           $configs = "${{ inputs.configurations }}".Split(";", [System.StringSplitOptions]::RemoveEmptyEntries)
 
-          # Load VS 2022 developer environment so msbuild.exe and MSVC tools are available
-          $vsInstallPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.Component.MSBuild -property installationPath
-          if (-not $vsInstallPath) {
-            throw "Visual Studio 2022 installation with MSBuild not found."
-          }
-          $devShellDll = Join-Path $vsInstallPath "Common7\Tools\Microsoft.VisualStudio.DevShell.Launcher.dll"
-          if (Test-Path $devShellDll) {
-            Import-Module $devShellDll
-            $vsArch = switch ($arch) {
-              "x86"   { "x86" }
-              "x64"   { "amd64" }
-              "ARM64" { "arm64" }
+          # Locate msbuild.exe directly via vswhere and known VS paths
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $msbuildExe = $null
+
+          if (Test-Path $vswhere) {
+            $vsInstallPath = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -property installationPath | Select-Object -First 1
+            if ($vsInstallPath) {
+              $candidates = @(
+                (Join-Path $vsInstallPath "MSBuild\Current\Bin\amd64\msbuild.exe"),
+                (Join-Path $vsInstallPath "MSBuild\Current\Bin\msbuild.exe")
+              )
+              foreach ($cand in $candidates) {
+                if (Test-Path $cand) {
+                  $msbuildExe = $cand
+                  break
+                }
+              }
             }
-            Enter-VsDevShell -VsInstallPath $vsInstallPath -DevCmdArguments "-arch=$vsArch" -SkipAutomaticLocation
           }
+
+          if (-not $msbuildExe) {
+            $fallbackCandidates = @(
+              "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\MSBuild\Current\Bin\amd64\msbuild.exe",
+              "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\MSBuild\Current\Bin\msbuild.exe",
+              "C:\Program Files\Microsoft Visual Studio\2022\Community\MSBuild\Current\Bin\amd64\msbuild.exe",
+              "C:\Program Files\Microsoft Visual Studio\2022\Community\MSBuild\Current\Bin\msbuild.exe"
+            )
+            foreach ($cand in $fallbackCandidates) {
+              if (Test-Path $cand) {
+                $msbuildExe = $cand
+                break
+              }
+            }
+          }
+
+          if (-not $msbuildExe) {
+            throw "Could not locate msbuild.exe on the runner."
+          }
+
+          Write-Host "Using MSBuild: $msbuildExe"
 
           $srcRoot = "$($env:RUNNER_TEMP)\lpn-src-$arch"
           New-Item -ItemType Directory -Path $srcRoot -Force | Out-Null
@@ -164,7 +189,6 @@ jobs:
           $icuSource = Get-ChildItem -Path $icuExtractDir -Directory | Select-Object -First 1
           $icuRootDir = $icuSource.FullName
           $icu4cDir = Join-Path $icuRootDir "icu4c"
-          $icuSln = Join-Path $icu4cDir "source\allinone\allinone.sln"
 
           # Download Abseil
           $abslVer = "${{ inputs.abseil_version }}"
@@ -236,7 +260,7 @@ jobs:
             $crtFlag = if ($cfg -eq "Debug") { "/MDd" } else { "/MD" }
             $msvcRuntime = if ($cfg -eq "Debug") { "MultiThreadedDebugDLL" } else { "MultiThreadedDLL" }
 
-            # 1. Build ICU via MSBuild per configuration (fresh copy so outputs don't collide across configs)
+            # 1. Build ICU via MSBuild per configuration
             $icuCfgDir = Join-Path $srcRoot "icu-build-$arch-$cfg"
             if (Test-Path $icuCfgDir) { Remove-Item $icuCfgDir -Recurse -Force }
             Copy-Item -Path $icu4cDir -Destination $icuCfgDir -Recurse -Force
@@ -247,7 +271,7 @@ jobs:
               "/p:Configuration=$cfg",
               "/p:Platform=$cmakeArch",
               "/p:RuntimeLibrary=$msvcRuntime",
-              "/p:AdditionalOptions=`"$commonDefs`"",
+              "/p:AdditionalOptions=$commonDefs",
               "/m:2",
               "/v:minimal"
             )
@@ -256,10 +280,10 @@ jobs:
             }
 
             Write-Host "Building ICU via MSBuild ($arch, $cfg, $msvcRuntime)..."
-            & msbuild @msbuildArgs
+            & $msbuildExe @msbuildArgs
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-            # Copy ICU headers, static libraries, and binaries into unified deps prefix
+            # Copy ICU headers, libraries, and binaries into unified deps prefix
             Copy-Item -Path (Join-Path $icuCfgDir "include\*") -Destination $depsIncDir -Recurse -Force
             Get-ChildItem -Path $icuCfgDir -Include "*.lib" -Recurse -ErrorAction SilentlyContinue |
               Copy-Item -Destination $depsLibDir -Force
