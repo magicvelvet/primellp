@@ -1,4 +1,4 @@
-name: Pack for Windows (Static Deps DLL)
+cname: Pack for Windows (Static Deps DLL)
 
 on:
   workflow_dispatch:
@@ -558,10 +558,33 @@ jobs:
             $cFlags = "$crtFlag $commonDefs /utf-8 /I`"$incDir`""
             $cxxFlags = "$crtFlag $commonDefs /EHsc /Zc:__cplusplus /utf-8 /DI18N_PHONENUMBERS_USE_STDMUTEX /I`"$incDir`""
 
-            $icuI18nLib = Join-Path $libDir "icuin.lib"
-            if (-not (Test-Path $icuI18nLib)) { $icuI18nLib = Join-Path $libDir "icuind.lib" }
-            $icuUcLib = Join-Path $libDir "icuuc.lib"
-            if (-not (Test-Path $icuUcLib)) { $icuUcLib = Join-Path $libDir "icuucd.lib" }
+            $ucCandidates = if ($cfg -eq "Debug") {
+              @("icuucd.lib", "icuuc.lib", "commond.lib", "common.lib")
+            } else {
+              @("icuuc.lib", "common.lib", "icuucd.lib", "commond.lib")
+            }
+            $i18nCandidates = if ($cfg -eq "Debug") {
+              @("icuind.lib", "icuin.lib", "i18nd.lib", "i18n.lib")
+            } else {
+              @("icuin.lib", "i18n.lib", "icuind.lib", "i18nd.lib")
+            }
+
+            $icuUcLib = $null
+            foreach ($cand in $ucCandidates) {
+              $p = Join-Path $libDir $cand
+              if (Test-Path $p) { $icuUcLib = $p; break }
+            }
+            if (-not $icuUcLib) { throw "Could not find static ICU uc library in $libDir." }
+
+            $icuI18nLib = $null
+            foreach ($cand in $i18nCandidates) {
+              $p = Join-Path $libDir $cand
+              if (Test-Path $p) { $icuI18nLib = $p; break }
+            }
+            if (-not $icuI18nLib) { throw "Could not find static ICU i18n library in $libDir." }
+
+            Write-Host "Resolved ICU_UC_LIB: $icuUcLib"
+            Write-Host "Resolved ICU_I18N_LIB: $icuI18nLib"
 
             $wholeArchiveFlags = @()
             $staticLibs = Get-ChildItem -Path $libDir -Filter "*.lib" -ErrorAction SilentlyContinue |
