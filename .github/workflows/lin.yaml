@@ -283,7 +283,9 @@ jobs:
           };
           EOF
 
-          SHARED_LINK_EXTRA="$WHOLE_ARCHIVE_FLAGS"
+          SYS_LIBS="-lpthread -ldl -lz"
+          SHARED_LINK_EXTRA="$SYS_LIBS"
+          EXE_LINK_EXTRA="$SYS_LIBS"
           if [ "$HIDE_DEP_SYMBOLS" = "true" ]; then
             SHARED_LINK_EXTRA="$SHARED_LINK_EXTRA -Wl,--version-script=${VERSION_SCRIPT}"
           fi
@@ -302,11 +304,12 @@ jobs:
               -DCMAKE_INSTALL_PREFIX="$install_dir" \
               -DCMAKE_PREFIX_PATH="$DEPS_PREFIX;$DEPS_PREFIX/lib64" \
               -DCMAKE_CXX_STANDARD=17 \
+              -DABSL_PROPAGATE_CXX_STD=ON \
               -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
               -DCMAKE_CXX_FLAGS="-fPIC" \
               -DCMAKE_C_FLAGS="-fPIC" \
               -DCMAKE_SHARED_LINKER_FLAGS="$SHARED_LINK_EXTRA" \
-              ${ABSL_DIR_FLAG:+"$ABSL_DIR_FLAG"} \
+              -DCMAKE_EXE_LINKER_FLAGS="$EXE_LINK_EXTRA" \
               -DBUILD_SHARED_LIBS=ON \
               -DBUILD_STATIC_LIBS=OFF \
               -DBUILD_TESTING=OFF \
