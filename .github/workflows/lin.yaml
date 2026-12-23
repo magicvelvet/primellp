@@ -190,18 +190,21 @@ jobs:
 
               # 2. Manually build static protobuf (no gtest/tests) with -fPIC
               if [ ! -f "$DEPS_PREFIX/lib/libprotobuf.a" ]; then
-                rm -rf "$DEPS_SRC/protobuf"*
-                PROTOBUF_VER="${PROTOBUF_VER:-}"
+                PROTOBUF_VER="${PROTOBUF_VER:-3.21.12}"
                 PB_TAG="v${PROTOBUF_VER}"
                 PB_BARE_VER=""
                 DOWNLOADED=0
 
-                if [ -n "$PROTOBUF_VER" ] && [[ "$PROTOBUF_VER" == 3.* ]] && [ "${PROTOBUF_VER#3.}" != "$PROTOBUF_VER" ]; then
-                  # For 3.21.x releases, the GitHub tag is v21.x while the cpp archive uses 3.21.x
+                set -u
+
+                if [[ "$PROTOBUF_VER" == 3.* ]] && [ "${PROTOBUF_VER#3.}" != "$PROTOBUF_VER" ]; then
                   PB_TAG="v${PROTOBUF_VER#3.}"
                 fi
                 PB_BARE_VER="${PB_TAG#v}"
 
+                echo "Using PROTOBUF_VER=${PROTOBUF_VER}, PB_TAG=${PB_TAG}"
+
+                rm -rf "$DEPS_SRC/protobuf"*
                 PB_URLS=(
                   "https://github.com/protocolbuffers/protobuf/releases/download/${PB_TAG}/protobuf-cpp-${PROTOBUF_VER}.tar.gz"
                   "https://github.com/protocolbuffers/protobuf/releases/download/${PB_TAG}/protobuf-${PB_BARE_VER}.tar.gz"
@@ -219,7 +222,7 @@ jobs:
                 done
 
                 if [ "$DOWNLOADED" -ne 1 ]; then
-                  echo "Failed to download protobuf for version '${PROTOBUF_VER}' (tag '${PB_TAG}')." >&2
+                  echo "Failed to download protobuf for version ${PROTOBUF_VER} (tag ${PB_TAG})." >&2
                   exit 1
                 fi
 
