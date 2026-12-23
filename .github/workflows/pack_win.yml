@@ -688,31 +688,50 @@ jobs:
               cmake @cmakeArgs
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-              # Ensure executable/test .vcxproj targets prepend stubdata.lib while keeping existing dependencies
-              if ($icuStubLib) {
-                $stubLeaf = Split-Path $icuStubLib -Leaf
-                Get-ChildItem -Path $buildDir -Filter "*.vcxproj" | ForEach-Object {
-                  $projPath = $_.FullName
-                  [xml]$projXml = Get-Content -Path $projPath
-                  $projNs = $projXml.DocumentElement.NamespaceURI
-                  $projMgr = New-Object System.Xml.XmlNamespaceManager($projXml.NameTable)
-                  $projMgr.AddNamespace("ms", $projNs)
-                  $depNodes = $projXml.SelectNodes("//ms:ItemDefinitionGroup/ms:Link/ms:AdditionalDependencies", $projMgr)
-                  $projMod = $false
-                  foreach ($dn in $depNodes) {
-                    $cur = $dn.InnerText
-                    if ($cur -match "common\.lib" -and $cur -notmatch [regex]::Escape($stubLeaf)) {
-                      if ($cur -match "%\(AdditionalDependencies\)") {
-                        $dn.InnerText = $cur -replace "%\(AdditionalDependencies\)", "$icuStubLib;%(AdditionalDependencies)"
-                      } else {
-                        $dn.InnerText = "$icuStubLib;$cur"
-                      }
-                      $projMod = $true
+              # Ensure test executable .vcxproj targets have required static/import libs while keeping %(AdditionalDependencies)
+              $extraTestLibs = @()
+              $phoneImplib = Join-Path $buildDir "$cfg\phonenumber.lib"
+              $geoImplib = Join-Path $buildDir "$cfg\geocoding.lib"
+              if ($icuStubLib) { $extraTestLibs += $icuStubLib }
+              foreach ($coreName in @("common.lib", "commond.lib", "i18n.lib", "i18nd.lib", "libprotobuf.lib", "libprotobufd.lib")) {
+                $p = Join-Path $libDir $coreName
+                if (Test-Path $p) { $extraTestLibs += $p }
+              }
+              foreach ($abslLib in ($staticLibs | Where-Object { $_.Name -like "absl_*.lib" })) {
+                $extraTestLibs += $abslLib.FullName
+              }
+
+              $testProjNames = @("libphonenumber_test.vcxproj", "geocoding_test_program.vcxproj")
+              foreach ($tpName in $testProjNames) {
+                $tpPath = Join-Path $buildDir $tpName
+                if (-not (Test-Path $tpPath)) { continue }
+                [xml]$tpXml = Get-Content -Path $tpPath
+                $tpNs = $tpXml.DocumentElement.NamespaceURI
+                $tpMgr = New-Object System.Xml.XmlNamespaceManager($tpXml.NameTable)
+                $tpMgr.AddNamespace("ms", $tpNs)
+                $depNodes = $tpXml.SelectNodes("//ms:ItemDefinitionGroup/ms:Link/ms:AdditionalDependencies", $tpMgr)
+                $tpMod = $false
+                foreach ($dn in $depNodes) {
+                  $cur = $dn.InnerText
+                  $toAdd = @()
+                  if ((Test-Path $phoneImplib) -and ($cur -notmatch "phonenumber\.lib")) { $toAdd += $phoneImplib }
+                  if (($tpName -eq "geocoding_test_program.vcxproj") -and (Test-Path $geoImplib) -and ($cur -notmatch "geocoding\.lib")) { $toAdd += $geoImplib }
+                  foreach ($el in $extraTestLibs) {
+                    $leaf = Split-Path $el -Leaf
+                    if ($cur -notmatch [regex]::Escape($leaf)) { $toAdd += $el }
+                  }
+                  if ($toAdd.Count -gt 0) {
+                    $prefixStr = ($toAdd -join ";")
+                    if ($cur -match "%\(AdditionalDependencies\)") {
+                      $dn.InnerText = $cur -replace "%\(AdditionalDependencies\)", "$prefixStr;%(AdditionalDependencies)"
+                    } else {
+                      $dn.InnerText = "$prefixStr;$cur"
                     }
+                    $tpMod = $true
                   }
-                  if ($projMod) {
-                    $projXml.Save($projPath)
-                  }
+                }
+                if ($tpMod) {
+                  $tpXml.Save($tpPath)
                 }
               }
 
@@ -725,7 +744,6 @@ jobs:
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
               # Ensure geocoding-shared links phonenumber.lib while keeping existing dependencies
-              $phoneImplib = Join-Path $buildDir "$cfg\phonenumber.lib"
               $geoVcxproj = Join-Path $buildDir "geocoding-shared.vcxproj"
               if ((Test-Path $geoVcxproj) -and (Test-Path $phoneImplib)) {
                 [xml]$geoXml = Get-Content -Path $geoVcxproj
@@ -759,8 +777,8 @@ jobs:
               cmake --build $buildDir --config $cfg --target geocoding-shared --verbose --parallel 1
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-              Write-Host "Building remaining targets for $arch ($cfg)..."
-              cmake --build $buildDir --config $cfg --verbose --parallel 2
+              Write-Host "Building remaining targets serially for $arch ($cfg)..."
+              cmake --build $buildDir --config $cfg --verbose --parallel 1
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
               if (-not $skipCtest) {
@@ -772,7 +790,7 @@ jobs:
               }
 
               Write-Host "Installing $arch ($cfg)..."
-              cmake --build $buildDir --config $cfg --target install --verbose --parallel 2
+              cmake --build $buildDir --config $cfg --target install --verbose --parallel 1
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             } finally {
               $env:PATH = $prevPath
