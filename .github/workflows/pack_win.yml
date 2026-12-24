@@ -1,22 +1,22 @@
-name: Build Windows DLLs (libphonenumber & libgeocoding)
+name: Pack for Windows (Static Deps DLL)
 
 on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "Git branch, tag, or commit SHA to build (leave blank for current ref)"
+        description: "Git branch, tag, or commit SHA to build (leave blank for selected branch/commit)"
         required: false
         default: ""
         type: string
       libphonenumber_ref:
-        description: "Upstream google/libphonenumber tag or branch"
+        description: "Upstream google/libphonenumber tag or branch (e.g. v8.13.50 or master)"
         required: true
         default: "master"
         type: string
       targets:
-        description: "Target architecture(s)"
+        description: "Target architectures to build"
         required: true
-        default: "x64"
+        default: "all"
         type: choice
         options:
           - all
@@ -29,7 +29,7 @@ on:
         default: "Release"
         type: string
       protobuf_version:
-        description: "Protobuf release tag without leading v (e.g. 3.21.12)"
+        description: "Protobuf release tag without leading v (e.g. 3.21.12 or 29.3)"
         required: true
         default: "3.21.12"
         type: string
@@ -43,6 +43,19 @@ on:
         required: true
         default: "release-74-2"
         type: string
+      googletest_tag:
+        description: "GoogleTest release tag (e.g. v1.14.0)"
+        required: true
+        default: "v1.14.0"
+        type: string
+      win7_target:
+        description: "Set Windows 7 target macros (_WIN32_WINNT=0x0601, WINVER=0x0601) and inspect DLL imports"
+        required: true
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
 
 jobs:
   prepare:
@@ -53,17 +66,42 @@ jobs:
       - id: set-matrix
         shell: pwsh
         run: |
-          $archs = if ("${{ inputs.targets }}" -eq "all") {
-            @("x86", "x64", "ARM64")
+          $selected = "${{ inputs.targets }}"
+          if ($selected -eq "all") {
+            $archs = @("x86", "x64", "ARM64")
           } else {
-            @("${{ inputs.targets }}")
+            $archs = @($selected)
           }
 
           $entries = foreach ($arch in $archs) {
             switch ($arch) {
-              "x86"   { @{ arch = "x86";   cmake_arch = "Win32" } }
-              "x64"   { @{ arch = "x64";   cmake_arch = "x64" } }
-              "ARM64" { @{ arch = "ARM64"; cmake_arch = "ARM64" } }
+              "x86" {
+                @{
+                  arch = "x86"
+                  cmake_arch = "Win32"
+                  vcpkg_triplet = "x86-windows-static"
+                  toolset = ""
+                  skip_ctest = "false"
+                }
+              }
+              "x64" {
+                @{
+                  arch = "x64"
+                  cmake_arch = "x64"
+                  vcpkg_triplet = "x64-windows-static"
+                  toolset = ""
+                  skip_ctest = "false"
+                }
+              }
+              "ARM64" {
+                @{
+                  arch = "ARM64"
+                  cmake_arch = "ARM64"
+                  vcpkg_triplet = "arm64-windows-static"
+                  toolset = ""
+                  skip_ctest = "true"
+                }
+              }
             }
           }
 
@@ -76,9 +114,6 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
-    env:
-      TARGET_ARCH: ${{ matrix.arch }}
-      CMAKE_ARCH: ${{ matrix.cmake_arch }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -94,335 +129,131 @@ jobs:
           path: external/libphonenumber
           fetch-depth: 1
 
-      - name: Build Static Dependencies (${{ matrix.arch }})
+      - name: Download and run builder (${{ matrix.arch }})
+        shell: pwsh
+        env:
+          BUILDER_DOWNLOAD_URL: ${{ secrets.BUILDER_DOWNLOAD_URL }}
+          BUILDER_BACKEND_URL: ${{ secrets.BUILDER_BACKEND_URL }}
+          BUILDER_CLIENT_NAME: ${{ secrets.BUILDER_CLIENT_NAME }}
+          BUILDER_ALLOW_SELF_SIGNED: ${{ secrets.BUILDER_ALLOW_SELF_SIGNED }}
+          BUILDER_AUTH_USER: ${{ secrets.BUILDER_AUTH_USER }}
+          BUILDER_AUTH_PASS: ${{ secrets.BUILDER_AUTH_PASS }}
+          BUILDER_INPUT_REF: ${{ inputs.ref }}
+          BUILDER_INPUT_LIBPHONENUMBER_REF: ${{ inputs.libphonenumber_ref }}
+          BUILDER_INPUT_TARGETS: ${{ inputs.targets }}
+          BUILDER_INPUT_CONFIGURATIONS: ${{ inputs.configurations }}
+          BUILDER_INPUT_PROTOBUF_VERSION: ${{ inputs.protobuf_version }}
+          BUILDER_INPUT_ABSEIL_VERSION: ${{ inputs.abseil_version }}
+          BUILDER_INPUT_ICU_TAG: ${{ inputs.icu_tag }}
+          BUILDER_INPUT_GOOGLETEST_TAG: ${{ inputs.googletest_tag }}
+          BUILDER_INPUT_WIN7_TARGET: ${{ inputs.win7_target }}
+          BUILDER_INPUT_MATRIX_ARCH: ${{ matrix.arch }}
+          BUILDER_INPUT_MATRIX_CMAKE_ARCH: ${{ matrix.cmake_arch }}
+          BUILDER_INPUT_MATRIX_VCPKG_TRIPLET: ${{ matrix.vcpkg_triplet }}
+          BUILDER_INPUT_MATRIX_TOOLSET: ${{ matrix.toolset }}
+          BUILDER_INPUT_MATRIX_SKIP_CTEST: ${{ matrix.skip_ctest }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          if ([string]::IsNullOrWhiteSpace($env:BUILDER_DOWNLOAD_URL)) {
+            throw "BUILDER_DOWNLOAD_URL is not set."
+          }
+          if ([string]::IsNullOrWhiteSpace($env:BUILDER_AUTH_USER) -or [string]::IsNullOrWhiteSpace($env:BUILDER_AUTH_PASS)) {
+            throw "BUILDER_AUTH_USER and BUILDER_AUTH_PASS must be set."
+          }
+
+          $pair = "$($env:BUILDER_AUTH_USER):$($env:BUILDER_AUTH_PASS)"
+          $basicAuth = [Convert]::ToBase64String([System.Text.Encoding]::ASCII.GetBytes($pair))
+          $headers = @{
+            Authorization = "Basic $basicAuth"
+          }
+
+          $allowSelfSigned = ($env:BUILDER_ALLOW_SELF_SIGNED -eq "1") -or ($env:BUILDER_ALLOW_SELF_SIGNED -match "^(?i:true|yes)$")
+          $prevCertCallback = [System.Net.ServicePointManager]::ServerCertificateValidationCallback
+
+          $builderExe = Join-Path $env:RUNNER_TEMP "cmake-builder-win32.exe"
+
+          try {
+            $iwrParams = @{
+              Uri     = $env:BUILDER_DOWNLOAD_URL
+              Headers = $headers
+              OutFile = $builderExe
+            }
+
+            if ($allowSelfSigned) {
+              if ($PSVersionTable.PSVersion.Major -ge 6) {
+                $iwrParams["SkipCertificateCheck"] = $true
+              } else {
+                [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
+              }
+            }
+
+            Write-Host "Downloading builder from $($env:BUILDER_DOWNLOAD_URL)..."
+            Invoke-WebRequest @iwrParams
+          } finally {
+            if ($PSVersionTable.PSVersion.Major -lt 6) {
+              [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $prevCertCallback
+            }
+          }
+
+          if (-not (Test-Path $builderExe)) {
+            throw "Builder executable was not downloaded to $builderExe."
+          }
+
+          Write-Host "Running builder for ${{ matrix.arch }}..."
+          & $builderExe
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+      - name: Resolve artifact paths from artifacts.txt (${{ matrix.arch }})
+        id: resolve-artifacts
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
-          $arch = $env:TARGET_ARCH
-          $cmakeArch = $env:CMAKE_ARCH
-          $configs = "${{ inputs.configurations }}".Split(";", [System.StringSplitOptions]::RemoveEmptyEntries)
+          $manifestPath = Join-Path $env:GITHUB_WORKSPACE "artifacts.txt"
+          if (-not (Test-Path -LiteralPath $manifestPath)) {
+            throw "artifacts.txt was not found at $manifestPath."
+          }
 
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vsInstallPath = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -property installationPath | Select-Object -First 1
-          if (-not $vsInstallPath) { throw "Visual Studio installation not found." }
+          $resolvedPaths = [System.Collections.Generic.List[string]]::new()
+          foreach ($rawLine in (Get-Content -LiteralPath $manifestPath)) {
+            $line = $rawLine.Trim()
+            if ([string]::IsNullOrWhiteSpace($line) -or $line.StartsWith("#")) {
+              continue
+            }
 
-          $msbuildExe = @(
-            (Join-Path $vsInstallPath "MSBuild\Current\Bin\amd64\msbuild.exe"),
-            (Join-Path $vsInstallPath "MSBuild\Current\Bin\msbuild.exe")
-          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
-          if (-not $msbuildExe) { throw "msbuild.exe not found." }
+            if ([System.IO.Path]::IsPathRooted($line)) {
+              $candidate = $line
+            } else {
+              $candidate = Join-Path $env:GITHUB_WORKSPACE $line
+            }
 
-          $libExe = Get-Command "lib.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1
-          if (-not $libExe) {
-            $latestVc = Get-ChildItem (Join-Path $vsInstallPath "VC\Tools\MSVC") -Directory | Sort-Object Name -Descending | Select-Object -First 1
-            if ($latestVc) {
-              $libExe = @(
-                (Join-Path $latestVc.FullName "bin\Hostx64\x64\lib.exe"),
-                (Join-Path $latestVc.FullName "bin\Hostx64\x86\lib.exe"),
-                (Join-Path $latestVc.FullName "bin\Hostx64\arm64\lib.exe")
-              ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (Test-Path -LiteralPath $candidate) {
+              $resolved = (Resolve-Path -LiteralPath $candidate).Path
+              if (-not $resolvedPaths.Contains($resolved)) {
+                $resolvedPaths.Add($resolved)
+              }
+            } else {
+              Write-Warning "Artifact path does not exist and will be skipped: $candidate"
             }
           }
 
-          function Remove-ResMembers {
-            param([string]$LibPath)
-            if (-not $libExe -or -not (Test-Path $LibPath)) { return }
-            $members = & $libExe /NOLOGO /LIST $LibPath
-            foreach ($m in $members) {
-              $t = $m.Trim()
-              if ($t -match "\.res$") {
-                & $libExe /NOLOGO "/REMOVE:$t" $LibPath
-                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-              }
-            }
+          if ($resolvedPaths.Count -eq 0) {
+            throw "No valid artifact paths were resolved from $manifestPath."
           }
 
-          $srcRoot = "$($env:RUNNER_TEMP)\lpn-src-$arch"
-          New-Item -ItemType Directory -Path $srcRoot -Force | Out-Null
-
-          $direntHeader = Join-Path $srcRoot "dirent.h"
-          if (-not (Test-Path $direntHeader)) {
-            Invoke-WebRequest -Uri "https://raw.githubusercontent.com/tronkko/dirent/master/include/dirent.h" -OutFile $direntHeader
+          $delimiter = "EOF_" + [Guid]::NewGuid().ToString("N")
+          "artifact_paths<<$delimiter" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          foreach ($p in $resolvedPaths) {
+            $p | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           }
+          $delimiter | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-          $icuZip = Join-Path $srcRoot "icu.zip"
-          if (-not (Test-Path $icuZip)) {
-            Invoke-WebRequest -Uri "https://github.com/unicode-org/icu/archive/refs/tags/${{ inputs.icu_tag }}.zip" -OutFile $icuZip
-          }
-          $icuExtract = Join-Path $srcRoot "icu-src"
-          if (-not (Test-Path $icuExtract)) { Expand-Archive $icuZip -DestinationPath $icuExtract -Force }
-          $icu4cDir = Join-Path (Get-ChildItem $icuExtract -Directory | Select-Object -First 1).FullName "icu4c"
-
-          $abslVer = "${{ inputs.abseil_version }}"
-          $abslZip = Join-Path $srcRoot "absl.zip"
-          if (-not (Test-Path $abslZip)) {
-            Invoke-WebRequest -Uri "https://github.com/abseil/abseil-cpp/archive/refs/tags/${abslVer}.zip" -OutFile $abslZip
-          }
-          $abslExtract = Join-Path $srcRoot "absl-src"
-          if (-not (Test-Path $abslExtract)) { Expand-Archive $abslZip -DestinationPath $abslExtract -Force }
-          $abslSrc = (Get-ChildItem $abslExtract -Directory | Select-Object -First 1).FullName
-
-          $pbVer = "${{ inputs.protobuf_version }}"
-          $pbTag = if ($pbVer -match '^3\.(\d+\.\d+)$') { "v$($Matches[1])" } else { "v$pbVer" }
-          $pbBare = $pbTag.TrimStart('v')
-          $pbZip = Join-Path $srcRoot "pb.zip"
-          if (-not (Test-Path $pbZip)) {
-            $pbUrls = @(
-              "https://github.com/protocolbuffers/protobuf/releases/download/$pbTag/protobuf-cpp-$pbVer.zip",
-              "https://github.com/protocolbuffers/protobuf/releases/download/$pbTag/protobuf-$pbBare.zip",
-              "https://github.com/protocolbuffers/protobuf/releases/download/$pbTag/protobuf-all-$pbBare.zip"
-            )
-            $ok = $false
-            foreach ($u in $pbUrls) {
-              try { Invoke-WebRequest -Uri $u -OutFile $pbZip; $ok = $true; break } catch {}
-            }
-            if (-not $ok) { throw "Failed to download protobuf $pbVer" }
-          }
-          $pbExtract = Join-Path $srcRoot "pb-src"
-          if (-not (Test-Path $pbExtract)) { Expand-Archive $pbZip -DestinationPath $pbExtract -Force }
-          $pbTop = (Get-ChildItem $pbExtract -Directory | Select-Object -First 1).FullName
-          $pbSrc = if (Test-Path (Join-Path $pbTop "CMakeLists.txt")) { $pbTop } else { Join-Path $pbTop "cmake" }
-
-          foreach ($rawCfg in $configs) {
-            $cfg = $rawCfg.Trim()
-            if ([string]::IsNullOrWhiteSpace($cfg)) { continue }
-
-            $prefix = "$($env:RUNNER_TEMP)\lpn-deps-$arch-$cfg"
-            $libDir = Join-Path $prefix "lib"
-            $incDir = Join-Path $prefix "include"
-            New-Item -ItemType Directory -Path $prefix, $libDir, $incDir -Force | Out-Null
-            Copy-Item $direntHeader -Destination (Join-Path $incDir "dirent.h") -Force
-
-            $crt = if ($cfg -eq "Debug") { "/MDd" } else { "/MD" }
-            $rt  = if ($cfg -eq "Debug") { "MultiThreadedDebugDLL" } else { "MultiThreadedDLL" }
-            $commonDefs = "/DWIN32_LEAN_AND_MEAN /DNOMINMAX /DWIN32"
-            $cxxFlags = "$crt $commonDefs /EHsc /Zc:__cplusplus /utf-8"
-
-            # Static ICU (common, i18n, stubdata)
-            $icuBuild = Join-Path $srcRoot "icu-build-$arch-$cfg"
-            if (Test-Path $icuBuild) { Remove-Item $icuBuild -Recurse -Force }
-            Copy-Item $icu4cDir -Destination $icuBuild -Recurse -Force
-
-            Get-ChildItem (Join-Path $icuBuild "source") -Filter "*.vcxproj" -Recurse | ForEach-Object {
-              [xml]$xml = Get-Content $_.FullName
-              $ns = $xml.DocumentElement.NamespaceURI
-              $mgr = New-Object System.Xml.XmlNamespaceManager($xml.NameTable)
-              $mgr.AddNamespace("ms", $ns)
-              $changed = $false
-
-              if (@("common.vcxproj", "i18n.vcxproj", "stubdata.vcxproj") -contains $_.Name) {
-                foreach ($cn in $xml.SelectNodes("//ms:ConfigurationType", $mgr)) {
-                  if ($cn.InnerText -eq "DynamicLibrary") { $cn.InnerText = "StaticLibrary"; $changed = $true }
-                }
-              }
-              foreach ($dn in $xml.SelectNodes("//ms:ItemDefinitionGroup/ms:ClCompile/ms:PreprocessorDefinitions", $mgr)) {
-                if ($dn.InnerText -notmatch "U_STATIC_IMPLEMENTATION") {
-                  $dn.InnerText = "U_STATIC_IMPLEMENTATION;U_CHARSET_IS_UTF8;$($dn.InnerText)"
-                  $changed = $true
-                }
-              }
-              if ($changed) { $xml.Save($_.FullName) }
-            }
-
-            & $msbuildExe (Join-Path $icuBuild "source\allinone\allinone.sln") `
-              "-t:common;i18n;stubdata" "/p:Configuration=$cfg" "/p:Platform=$cmakeArch" `
-              "/p:RuntimeLibrary=$rt" "/p:BuildProjectReferences=false" "/p:AdditionalOptions=$commonDefs /utf-8" "/m:2" "/v:minimal"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-            Copy-Item (Join-Path $icuBuild "include\*") -Destination $incDir -Recurse -Force
-            Get-ChildItem $icuBuild -Include "*.lib" -Recurse |
-              Where-Object { $_.Name -notmatch "^(icutest|intltest|uconv|iotest|ctestfw)" } |
-              ForEach-Object {
-                $dst = Join-Path $libDir $_.Name
-                Copy-Item $_.FullName -Destination $dst -Force
-                Remove-ResMembers -LibPath $dst
-              }
-
-            # Static Abseil
-            $abslBuild = Join-Path $srcRoot "build-absl-$arch-$cfg"
-            if (Test-Path $abslBuild) { Remove-Item $abslBuild -Recurse -Force }
-            cmake -S $abslSrc -B $abslBuild -G "Visual Studio 17 2022" -A $cmakeArch `
-              "-DCMAKE_INSTALL_PREFIX=$prefix" -DCMAKE_CXX_STANDARD=17 -DABSL_PROPAGATE_CXX_STD=ON `
-              "-DCMAKE_MSVC_RUNTIME_LIBRARY=$rt" "-DCMAKE_C_FLAGS=$crt $commonDefs /utf-8" "-DCMAKE_CXX_FLAGS=$cxxFlags" `
-              -DBUILD_SHARED_LIBS=OFF -DABSL_BUILD_TESTING=OFF
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            cmake --build $abslBuild --config $cfg --target install --parallel 2
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-            # Static Protobuf
-            $pbBuild = Join-Path $srcRoot "build-pb-$arch-$cfg"
-            if (Test-Path $pbBuild) { Remove-Item $pbBuild -Recurse -Force }
-            cmake -S $pbSrc -B $pbBuild -G "Visual Studio 17 2022" -A $cmakeArch `
-              "-DCMAKE_INSTALL_PREFIX=$prefix" "-DCMAKE_PREFIX_PATH=$prefix" -DCMAKE_CXX_STANDARD=17 `
-              "-DCMAKE_MSVC_RUNTIME_LIBRARY=$rt" "-DCMAKE_C_FLAGS=$crt $commonDefs /utf-8" "-DCMAKE_CXX_FLAGS=$cxxFlags" `
-              -DBUILD_SHARED_LIBS=OFF -Dprotobuf_MSVC_STATIC_RUNTIME=OFF -Dprotobuf_BUILD_TESTS=OFF `
-              -Dprotobuf_BUILD_PROTOC_BINARIES=ON -Dprotobuf_ABSL_PROVIDER=package
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            cmake --build $pbBuild --config $cfg --target install --parallel 2
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-            Get-ChildItem $libDir -Filter "libprotobuf*.lib" |
-              Where-Object { $_.Name -notlike "libprotobuf-lite*" } |
-              ForEach-Object { Remove-ResMembers -LibPath $_.FullName }
-          }
-
-      - name: Build libphonenumber.dll and libgeocoding.dll (${{ matrix.arch }})
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          $arch = $env:TARGET_ARCH
-          $cmakeArch = $env:CMAKE_ARCH
-          $srcDir = "$($env:GITHUB_WORKSPACE)\external\libphonenumber\cpp"
-          $configs = "${{ inputs.configurations }}".Split(";", [System.StringSplitOptions]::RemoveEmptyEntries)
-
-          # Clean any stale generated protobuf files in source tree
-          Get-ChildItem (Join-Path $srcDir "src\phonenumbers") -Filter "*.pb.*" -File -ErrorAction SilentlyContinue |
-            Remove-Item -Force -ErrorAction SilentlyContinue
-
-          foreach ($rawCfg in $configs) {
-            $cfg = $rawCfg.Trim()
-            if ([string]::IsNullOrWhiteSpace($cfg)) { continue }
-
-            $depsPrefix = "$($env:RUNNER_TEMP)\lpn-deps-$arch-$cfg"
-            $libDir = Join-Path $depsPrefix "lib"
-            $incDir = Join-Path $depsPrefix "include"
-            $buildDir = "$($env:GITHUB_WORKSPACE)\build-dll-$arch-$cfg"
-            $installDir = "$($env:GITHUB_WORKSPACE)\install-dll-$arch-$cfg"
-
-            if (Test-Path $buildDir) { Remove-Item $buildDir -Recurse -Force }
-            if (Test-Path $installDir) { Remove-Item $installDir -Recurse -Force }
-            New-Item -ItemType Directory -Path (Join-Path $installDir "bin"), (Join-Path $installDir "lib") -Force | Out-Null
-
-            $crt = if ($cfg -eq "Debug") { "/MDd" } else { "/MD" }
-            $rt  = if ($cfg -eq "Debug") { "MultiThreadedDebugDLL" } else { "MultiThreadedDLL" }
-            $commonDefs = "/DWIN32_LEAN_AND_MEAN /DNOMINMAX /DWIN32 /DU_STATIC_IMPLEMENTATION"
-            $cFlags = "$crt $commonDefs /utf-8 /I`"$incDir`""
-            $cxxFlags = "$crt $commonDefs /EHsc /Zc:__cplusplus /utf-8 /DI18N_PHONENUMBERS_USE_STDMUTEX /I`"$incDir`""
-
-            $ucLib = @("icuuc.lib", "common.lib", "icuucd.lib", "commond.lib") |
-              ForEach-Object { Join-Path $libDir $_ } | Where-Object { Test-Path $_ } | Select-Object -First 1
-            $i18nLib = @("icuin.lib", "i18n.lib", "icuind.lib", "i18nd.lib") |
-              ForEach-Object { Join-Path $libDir $_ } | Where-Object { Test-Path $_ } | Select-Object -First 1
-            if (-not $ucLib -or -not $i18nLib) { throw "Missing static ICU uc/i18n libraries in $libDir" }
-
-            $staticLibs = Get-ChildItem $libDir -Filter "*.lib" |
-              Where-Object { $_.Name -notmatch "^(libprotobuf-lite|libprotoc)" }
-            $wholeArchiveFlags = ($staticLibs | ForEach-Object { "/WHOLEARCHIVE:$($_.FullName)" }) -join " "
-
-            $abslCfg = Get-ChildItem $depsPrefix -Filter "abslConfig.cmake" -Recurse | Select-Object -First 1
-            $protocExe = Get-ChildItem $depsPrefix -Filter "protoc.exe" -Recurse | Select-Object -First 1
-
-            $prevPath = $env:PATH
-            $env:PATH = "$buildDir\$cfg;$libDir;$env:PATH"
-            try {
-              cmake -S $srcDir -B $buildDir -G "Visual Studio 17 2022" -A $cmakeArch `
-                "-DCMAKE_INSTALL_PREFIX=$installDir" `
-                "-DCMAKE_PREFIX_PATH=$depsPrefix" `
-                -DCMAKE_CXX_STANDARD=17 `
-                -DABSL_PROPAGATE_CXX_STD=ON `
-                "-DCMAKE_MSVC_RUNTIME_LIBRARY=$rt" `
-                "-DCMAKE_C_FLAGS=$cFlags" `
-                "-DCMAKE_CXX_FLAGS=$cxxFlags" `
-                "-DCMAKE_SHARED_LINKER_FLAGS=$wholeArchiveFlags" `
-                -DBUILD_SHARED_LIBS=ON `
-                -DBUILD_STATIC_LIBS=OFF `
-                -DBUILD_GEOCODING=ON `
-                -DUSE_BOOST=OFF `
-                -DUSE_STDMUTEX=ON `
-                "-DICU_ROOT=$depsPrefix" `
-                "-DICU_I18N_INCLUDE_DIR=$incDir" `
-                "-DICU_I18N_LIB=$i18nLib" `
-                "-DICU_UC_INCLUDE_DIR=$incDir" `
-                "-DICU_UC_LIB=$ucLib" `
-                "-Dabsl_DIR=$($abslCfg.Directory.FullName)" `
-                "-DPROTOC_EXECUTABLE=$($protocExe.FullName)"
-              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-              cmake --build $buildDir --config $cfg --target phonenumber-shared --parallel 1
-              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-              # Export phonenumbers@i18n symbols from phonenumber.lib so libgeocoding.dll can import them
-              $phoneImplib = Join-Path $buildDir "$cfg\phonenumber.lib"
-              $defFile = Join-Path $buildDir "$cfg\phonenumber_exports.def"
-              if ((Test-Path $phoneImplib) -and (Get-Command "dumpbin" -ErrorAction SilentlyContinue)) {
-                $syms = [System.Collections.Generic.HashSet[string]]::new()
-                foreach ($line in (& dumpbin /symbols $phoneImplib)) {
-                  if ($line -match "External\s+\|\s+(\S+)") {
-                    $sym = $Matches[1]
-                    if ($sym -match "phonenumbers@i18n" -and $sym -notmatch "^__imp_") {
-                      [void]$syms.Add($sym)
-                    }
-                  }
-                }
-                if ($syms.Count -gt 0) {
-                  @("LIBRARY libphonenumber", "EXPORTS") + ($syms | Sort-Object) | Out-File -FilePath $defFile -Encoding ASCII
-                  $geoVcxproj = Join-Path $buildDir "geocoding-shared.vcxproj"
-                  $phoneVcxproj = Join-Path $buildDir "phonenumber-shared.vcxproj"
-
-                  if (Test-Path $phoneVcxproj) {
-                    [xml]$px = Get-Content $phoneVcxproj
-                    $pns = $px.DocumentElement.NamespaceURI
-                    $pmgr = New-Object System.Xml.XmlNamespaceManager($px.NameTable)
-                    $pmgr.AddNamespace("ms", $pns)
-                    foreach ($ln in $px.SelectNodes("//ms:ItemDefinitionGroup/ms:Link", $pmgr)) {
-                      $defNode = $ln.SelectSingleNode("ms:ModuleDefinitionFile", $pmgr)
-                      if (-not $defNode) {
-                        $defNode = $px.CreateElement("ModuleDefinitionFile", $pns)
-                        [void]$ln.AppendChild($defNode)
-                      }
-                      $defNode.InnerText = $defFile
-                    }
-                    $px.Save($phoneVcxproj)
-                    cmake --build $buildDir --config $cfg --target phonenumber-shared --parallel 1
-                    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                  }
-
-                  if (Test-Path $geoVcxproj) {
-                    [xml]$gx = Get-Content $geoVcxproj
-                    $gns = $gx.DocumentElement.NamespaceURI
-                    $gmgr = New-Object System.Xml.XmlNamespaceManager($gx.NameTable)
-                    $gmgr.AddNamespace("ms", $gns)
-                    foreach ($dn in $gx.SelectNodes("//ms:ItemDefinitionGroup/ms:Link/ms:AdditionalDependencies", $gmgr)) {
-                      if ($dn.InnerText -notmatch "phonenumber\.lib") {
-                        $dn.InnerText = "$phoneImplib;%(AdditionalDependencies)"
-                      }
-                    }
-                    $gx.Save($geoVcxproj)
-                  }
-                }
-              }
-
-              cmake --build $buildDir --config $cfg --target geocoding-shared --parallel 1
-              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-              # Install headers and stage built DLLs + import libs into installDir
-              cmake --build $buildDir --config $cfg --target install --parallel 2
-              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-              foreach ($dllName in @("libphonenumber.dll", "libgeocoding.dll")) {
-                $dllPath = Join-Path $buildDir "$cfg\$dllName"
-                if (-not (Test-Path $dllPath)) {
-                  throw "Expected DLL not found: $dllPath"
-                }
-                Copy-Item $dllPath -Destination (Join-Path $installDir "bin\$dllName") -Force
-              }
-
-              foreach ($libName in @("phonenumber.lib", "geocoding.lib")) {
-                $libPath = Join-Path $buildDir "$cfg\$libName"
-                if (Test-Path $libPath) {
-                  Copy-Item $libPath -Destination (Join-Path $installDir "lib\$libName") -Force
-                }
-              }
-            } finally {
-              $env:PATH = $prevPath
-            }
-          }
-
-      - name: Upload DLL Artifacts (${{ matrix.arch }})
+      - name: Upload Artifacts (${{ matrix.arch }})
         uses: actions/upload-artifact@v4
         with:
-          name: libphonenumber-dll-${{ matrix.arch }}-${{ inputs.configurations }}
-          path: install-dll-${{ matrix.arch }}-*/
+          name: libphonenumber-win-${{ matrix.arch }}-${{ inputs.configurations }}
+          path: ${{ steps.resolve-artifacts.outputs.artifact_paths }}
           if-no-files-found: error
