@@ -352,6 +352,15 @@ jobs:
 
             cmake --build "$build_dir" --target install -j "$JOBS"
 
+            # Bundle Abseil headers used by public libphonenumber headers
+            if [ -d "$DEPS_PREFIX/include/absl" ]; then
+              mkdir -p "$install_dir/include"
+              rm -rf "$install_dir/include/absl"
+              cp -RL "$DEPS_PREFIX/include/absl" "$install_dir/include/absl"
+              echo "=== Bundled Abseil headers into $install_dir/include/absl ==="
+              find "$install_dir/include/absl" -name "*.h" | head -n 10 || true
+            fi
+
             # Ensure generate_geocoding_data is included in install_dir if not installed by default
             if [ -f "$build_dir/tools/generate_geocoding_data" ] && [ ! -f "$install_dir/bin/generate_geocoding_data" ]; then
               mkdir -p "$install_dir/bin"
