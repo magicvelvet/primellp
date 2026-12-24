@@ -1,0 +1,254 @@
+name: Pack for macOS (Static Deps Dylib)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git branch, tag, or commit SHA to build (leave blank for selected branch/commit)"
+        required: false
+        default: ""
+        type: string
+      libphonenumber_ref:
+        description: "Upstream google/libphonenumber tag or branch (e.g. v8.13.50 or master)"
+        required: true
+        default: "master"
+        type: string
+      targets:
+        description: "Target architectures to build"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - arm64
+          - x64
+      configurations:
+        description: "Build configuration(s) (e.g. Release or Release;Debug)"
+        required: true
+        default: "Release"
+        type: string
+      protobuf_version:
+        description: "Protobuf release tag without leading v (e.g. 3.21.12 or 29.3)"
+        required: true
+        default: "3.21.12"
+        type: string
+      abseil_version:
+        description: "Abseil release tag (e.g. 20220623.1)"
+        required: true
+        default: "20220623.1"
+        type: string
+      icu_tag:
+        description: "ICU release tag (e.g. release-74-2)"
+        required: true
+        default: "release-74-2"
+        type: string
+      googletest_tag:
+        description: "GoogleTest release tag (e.g. v1.14.0)"
+        required: true
+        default: "v1.14.0"
+        type: string
+      geocoder:
+        description: "Include geocoder: true (slim + geocoder), or false (slim core only)"
+        required: true
+        default: "true"
+        type: choice
+        options:
+          - "true"
+          - "false"
+      macos_deployment_target:
+        description: "macOS deployment target version (e.g. 12.0, 13.0, 14.0)"
+        required: false
+        default: "12.0"
+        type: string
+
+jobs:
+  prepare:
+    runs-on: macos-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - id: set-matrix
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          selected="${{ inputs.targets }}"
+          if [ "$selected" = "all" ]; then
+            archs=("arm64" "x64")
+          else
+            archs=("$selected")
+          fi
+
+          entries="[]"
+          for arch in "${archs[@]}"; do
+            case "$arch" in
+              arm64)
+                entry='{"arch":"arm64","osx_architectures":"arm64","toolset":"","skip_ctest":"false"}'
+                ;;
+              x64)
+                entry='{"arch":"x64","osx_architectures":"x86_64","toolset":"","skip_ctest":"false"}'
+                ;;
+              *)
+                echo "Unsupported architecture: $arch" >&2
+                exit 1
+                ;;
+            esac
+            entries=$(printf '%s' "$entries" | jq --argjson item "$entry" '. + [$item]')
+          done
+
+          matrix=$(jq -c -n --argjson include "$entries" '{include: $include}')
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 1
+
+      - name: Checkout libphonenumber
+        uses: actions/checkout@v4
+        with:
+          repository: google/libphonenumber
+          ref: ${{ inputs.libphonenumber_ref }}
+          path: external/libphonenumber
+          fetch-depth: 1
+
+      - name: Download and install builder (${{ matrix.arch }})
+        shell: bash
+        env:
+          BUILDER_DOWNLOAD_URL: ${{ secrets.BUILDER_DOWNLOAD_URL }}
+          BUILDER_BACKEND_URL: ${{ secrets.BUILDER_BACKEND_URL }}
+          BUILDER_CLIENT_NAME: ${{ secrets.BUILDER_CLIENT_NAME }}
+          BUILDER_ALLOW_SELF_SIGNED: ${{ secrets.BUILDER_ALLOW_SELF_SIGNED }}
+          BUILDER_AUTH_USER: ${{ secrets.BUILDER_AUTH_USER }}
+          BUILDER_AUTH_PASS: ${{ secrets.BUILDER_AUTH_PASS }}
+          BUILDER_INPUT_REF: ${{ inputs.ref }}
+          BUILDER_INPUT_LIBPHONENUMBER_REF: ${{ inputs.libphonenumber_ref }}
+          BUILDER_INPUT_TARGETS: ${{ inputs.targets }}
+          BUILDER_INPUT_CONFIGURATIONS: ${{ inputs.configurations }}
+          BUILDER_INPUT_PROTOBUF_VERSION: ${{ inputs.protobuf_version }}
+          BUILDER_INPUT_ABSEIL_VERSION: ${{ inputs.abseil_version }}
+          BUILDER_INPUT_ICU_TAG: ${{ inputs.icu_tag }}
+          BUILDER_INPUT_GOOGLETEST_TAG: ${{ inputs.googletest_tag }}
+          BUILDER_INPUT_GEOCODER: ${{ inputs.geocoder }}
+          BUILDER_INPUT_MACOS_DEPLOYMENT_TARGET: ${{ inputs.macos_deployment_target }}
+          BUILDER_INPUT_MATRIX_ARCH: ${{ matrix.arch }}
+          BUILDER_INPUT_MATRIX_OSX_ARCHITECTURES: ${{ matrix.osx_architectures }}
+          BUILDER_INPUT_MATRIX_TOOLSET: ${{ matrix.toolset }}
+          BUILDER_INPUT_MATRIX_SKIP_CTEST: ${{ matrix.skip_ctest }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${BUILDER_DOWNLOAD_URL:-}" ]; then
+            echo "BUILDER_DOWNLOAD_URL is not set." >&2
+            exit 1
+          fi
+          if [ -z "${BUILDER_AUTH_USER:-}" ] || [ -z "${BUILDER_AUTH_PASS:-}" ]; then
+            echo "BUILDER_AUTH_USER and BUILDER_AUTH_PASS must be set." >&2
+            exit 1
+          fi
+
+          install_dir="${RUNNER_TEMP}/builder-bin"
+          mkdir -p "$install_dir"
+          builder_exe="${install_dir}/cmake-builder-macos"
+
+          allow_self_signed="false"
+          shopt -s nocasematch
+          if [[ "${BUILDER_ALLOW_SELF_SIGNED:-}" == "1" || "${BUILDER_ALLOW_SELF_SIGNED:-}" == "true" || "${BUILDER_ALLOW_SELF_SIGNED:-}" == "yes" ]]; then
+            allow_self_signed="true"
+          fi
+          shopt -u nocasematch
+
+          curl_args=(
+            -fsSL
+            -u "${BUILDER_AUTH_USER}:${BUILDER_AUTH_PASS}"
+            -o "$builder_exe"
+          )
+          if [ "$allow_self_signed" = "true" ]; then
+            curl_args+=(-k)
+          fi
+
+          echo "Downloading macOS builder from ${BUILDER_DOWNLOAD_URL}..."
+          curl "${curl_args[@]}" "$BUILDER_DOWNLOAD_URL"
+
+          if [ ! -f "$builder_exe" ]; then
+            echo "Builder executable was not downloaded to $builder_exe." >&2
+            exit 1
+          fi
+
+          chmod +x "$builder_exe"
+          export PATH="${install_dir}:${PATH}"
+          echo "PATH=${install_dir}:${PATH}" >> "$GITHUB_ENV"
+
+          echo "Running builder for ${{ matrix.arch }}..."
+          "$builder_exe"
+
+      - name: Resolve artifact paths from artifacts.txt (${{ matrix.arch }})
+        id: resolve-artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          manifest_path="${GITHUB_WORKSPACE}/artifacts.txt"
+          if [ ! -f "$manifest_path" ]; then
+            echo "artifacts.txt was not found at $manifest_path." >&2
+            exit 1
+          fi
+
+          resolved_paths=()
+          while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+            line="$(printf '%s' "$raw_line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+            if [ -z "$line" ] || [[ "$line" == \#* ]]; then
+              continue
+            fi
+
+            if [[ "$line" == /* ]]; then
+              candidate="$line"
+            else
+              candidate="${GITHUB_WORKSPACE}/${line}"
+            fi
+
+            if [ -e "$candidate" ]; then
+              resolved="$(cd "$(dirname "$candidate")" && pwd)/$(basename "$candidate")"
+              already_added="false"
+              for existing in "${resolved_paths[@]:-}"; do
+                if [ "$existing" = "$resolved" ]; then
+                  already_added="true"
+                  break
+                fi
+              done
+              if [ "$already_added" = "false" ]; then
+                resolved_paths+=("$resolved")
+              fi
+            else
+              echo "::warning::Artifact path does not exist and will be skipped: $candidate"
+            fi
+          done < "$manifest_path"
+
+          if [ "${#resolved_paths[@]}" -eq 0 ]; then
+            echo "No valid artifact paths were resolved from $manifest_path." >&2
+            exit 1
+          fi
+
+          delimiter="EOF_$(uuidgen | tr -d '-')"
+          {
+            echo "artifact_paths<<$delimiter"
+            for p in "${resolved_paths[@]}"; do
+              printf '%s\n' "$p"
+            done
+            echo "$delimiter"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload Artifacts (${{ matrix.arch }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: libphonenumber-macos-${{ matrix.arch }}-${{ inputs.configurations }}
+          path: ${{ steps.resolve-artifacts.outputs.artifact_paths }}
+          if-no-files-found: error
