@@ -23,6 +23,15 @@ on:
           - x86
           - x64
           - ARM64
+      geocoder:
+        description: "Build variant(s): both (slim + geocoder), true (geocoder only), or false (slim core only)"
+        required: true
+        default: "both"
+        type: choice
+        options:
+          - both
+          - "true"
+          - "false"
       protobuf_version:
         description: "Protobuf release tag without leading v (e.g. 3.21.12 or 29.3)"
         required: true
@@ -61,17 +70,37 @@ jobs:
       - id: set-matrix
         shell: pwsh
         run: |
-          $selected = "${{ inputs.targets }}"
-          if ($selected -eq "all") {
+          $selectedTargets = "${{ inputs.targets }}"
+          if ($selectedTargets -eq "all") {
             $archs = @("x86", "x64", "ARM64")
           } else {
-            $archs = @($selected)
+            $archs = @($selectedTargets)
+          }
+
+          $selectedGeocoder = "${{ inputs.geocoder }}"
+          switch ($selectedGeocoder) {
+            "both" {
+              $geocoderModes = @(
+                @{ enabled = "true"; suffix = "geocoder" }
+                @{ enabled = "false"; suffix = "core" }
+              )
+            }
+            "true" {
+              $geocoderModes = @(
+                @{ enabled = "true"; suffix = "geocoder" }
+              )
+            }
+            "false" {
+              $geocoderModes = @(
+                @{ enabled = "false"; suffix = "core" }
+              )
+            }
           }
 
           $entries = foreach ($arch in $archs) {
             switch ($arch) {
               "x86" {
-                @{
+                $base = @{
                   arch = "x86"
                   cmake_arch = "Win32"
                   vcpkg_triplet = "x86-windows-static"
@@ -81,7 +110,7 @@ jobs:
                 }
               }
               "x64" {
-                @{
+                $base = @{
                   arch = "x64"
                   cmake_arch = "x64"
                   vcpkg_triplet = "x64-windows-static"
@@ -91,7 +120,7 @@ jobs:
                 }
               }
               "ARM64" {
-                @{
+                $base = @{
                   arch = "ARM64"
                   cmake_arch = "ARM64"
                   vcpkg_triplet = "arm64-windows-static"
@@ -99,6 +128,19 @@ jobs:
                   toolset = ""
                   skip_ctest = "true"
                 }
+              }
+            }
+
+            foreach ($gm in $geocoderModes) {
+              @{
+                arch = $base.arch
+                cmake_arch = $base.cmake_arch
+                vcpkg_triplet = $base.vcpkg_triplet
+                vcvars_arch = $base.vcvars_arch
+                toolset = $base.toolset
+                skip_ctest = $base.skip_ctest
+                build_geocoder = $gm.enabled
+                variant_suffix = $gm.suffix
               }
             }
           }
@@ -127,6 +169,20 @@ jobs:
           path: external/libphonenumber
           fetch-depth: 1
 
+      - name: Cache downloaded archives (${{ matrix.arch }})
+        id: cache-archives
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\lpn-archives-${{ matrix.arch }}
+          key: lpn-archives-${{ matrix.arch }}-icu-${{ inputs.icu_tag }}-absl-${{ inputs.abseil_version }}-pb-${{ inputs.protobuf_version }}-gtest-${{ inputs.googletest_tag }}
+
+      - name: Cache static dependencies (${{ matrix.arch }})
+        id: cache-deps
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\lpn-deps-${{ matrix.arch }}-Release
+          key: lpn-deps-${{ matrix.arch }}-Release-win7-${{ inputs.win7_target }}-icu-${{ inputs.icu_tag }}-absl-${{ inputs.abseil_version }}-pb-${{ inputs.protobuf_version }}-gtest-${{ inputs.googletest_tag }}
+
       # Static dependencies: ICU (static libs + bundled data), Abseil, Protobuf, GoogleTest.
       # Everything goes into RUNNER_TEMP\lpn-deps-<arch>-Release.
       - name: Build static ICU, Abseil, Protobuf and GoogleTest (${{ matrix.arch }})
@@ -139,6 +195,7 @@ jobs:
           ABSEIL_VERSION: ${{ inputs.abseil_version }}
           PROTOBUF_VERSION: ${{ inputs.protobuf_version }}
           GOOGLETEST_TAG: ${{ inputs.googletest_tag }}
+          DEPS_CACHE_HIT: ${{ steps.cache-deps.outputs.cache-hit }}
         run: |
           $ErrorActionPreference = "Stop"
           $ProgressPreference = "SilentlyContinue"   # much faster Invoke-WebRequest downloads
@@ -146,6 +203,28 @@ jobs:
           $arch = $env:TARGET_ARCH
           $cmakeArch = $env:CMAKE_ARCH
           $cfg = "Release"
+
+          $srcRoot = Join-Path $env:RUNNER_TEMP "lpn-src-$arch"
+          $archiveRoot = Join-Path $env:RUNNER_TEMP "lpn-archives-$arch"
+          $depsPrefix = Join-Path $env:RUNNER_TEMP "lpn-deps-$arch-$cfg"
+          $depsLibDir = Join-Path $depsPrefix "lib"
+          $depsIncDir = Join-Path $depsPrefix "include"
+          New-Item -ItemType Directory -Path $srcRoot, $archiveRoot, $depsPrefix, $depsLibDir, $depsIncDir, (Join-Path $depsPrefix "bin") -Force | Out-Null
+
+          $requiredLibs = @("icudt.lib", "common.lib", "i18n.lib")
+          $hasCoreDeps = $true
+          foreach ($rl in $requiredLibs) {
+            if (-not (Test-Path (Join-Path $depsLibDir $rl))) {
+              $hasCoreDeps = $false
+              break
+            }
+          }
+
+          if ($env:DEPS_CACHE_HIT -eq "true" -and $hasCoreDeps) {
+            Write-Host "=== Restored static dependencies from cache ($depsPrefix) ==="
+            Get-ChildItem -Path $depsLibDir -Filter "*.lib" | Select-Object -ExpandProperty Name
+            exit 0
+          }
 
           $commonDefs = "/DWIN32_LEAN_AND_MEAN /DNOMINMAX /DWIN32"
           if ($env:WIN7_TARGET -eq "true") { $commonDefs = "$commonDefs /D_WIN32_WINNT=0x0601 /DWINVER=0x0601" }
@@ -203,24 +282,18 @@ jobs:
             }
           }
 
-          $srcRoot = Join-Path $env:RUNNER_TEMP "lpn-src-$arch"
-          $depsPrefix = Join-Path $env:RUNNER_TEMP "lpn-deps-$arch-$cfg"
-          $depsLibDir = Join-Path $depsPrefix "lib"
-          $depsIncDir = Join-Path $depsPrefix "include"
-          New-Item -ItemType Directory -Path $srcRoot, $depsPrefix, $depsLibDir, $depsIncDir, (Join-Path $depsPrefix "bin") -Force | Out-Null
-
-          $direntHeader = Join-Path $srcRoot "dirent.h"
+          $direntHeader = Join-Path $archiveRoot "dirent.h"
           Get-FileAtomically -Uri "https://raw.githubusercontent.com/tronkko/dirent/master/include/dirent.h" -OutFile $direntHeader
           Copy-Item -Path $direntHeader -Destination (Join-Path $depsIncDir "dirent.h") -Force
 
           # ---- Sources at the requested versions ----
-          $icuZip = Join-Path $srcRoot "icu-$($env:ICU_TAG).zip"
+          $icuZip = Join-Path $archiveRoot "icu-$($env:ICU_TAG).zip"
           Get-FileAtomically -Uri "https://github.com/unicode-org/icu/archive/refs/tags/$($env:ICU_TAG).zip" -OutFile $icuZip
           $icuExtract = Join-Path $srcRoot "icu-src"
           Expand-ZipWithTar -Archive $icuZip -Dest $icuExtract
           $icu4cPristine = Join-Path (Get-ChildItem -Path $icuExtract -Directory | Select-Object -First 1).FullName "icu4c"
 
-          $abslZip = Join-Path $srcRoot "abseil-$($env:ABSEIL_VERSION).zip"
+          $abslZip = Join-Path $archiveRoot "abseil-$($env:ABSEIL_VERSION).zip"
           Get-FileAtomically -Uri "https://github.com/abseil/abseil-cpp/archive/refs/tags/$($env:ABSEIL_VERSION).zip" -OutFile $abslZip
           $abslExtract = Join-Path $srcRoot "absl-src"
           Expand-ZipWithTar -Archive $abslZip -Dest $abslExtract
@@ -229,13 +302,13 @@ jobs:
           # Protobuf: the release asset protobuf-cpp-<ver>.zip is not published for every tag,
           # so the GitHub tag source archive (contains the CMake project) is used.
           $pbTag = "v$($env:PROTOBUF_VERSION)"
-          $pbZip = Join-Path $srcRoot "protobuf-$($env:PROTOBUF_VERSION).zip"
+          $pbZip = Join-Path $archiveRoot "protobuf-$($env:PROTOBUF_VERSION).zip"
           Get-FileAtomically -Uri "https://github.com/protocolbuffers/protobuf/archive/refs/tags/$pbTag.zip" -OutFile $pbZip
           $pbExtract = Join-Path $srcRoot "pb-src"
           Expand-ZipWithTar -Archive $pbZip -Dest $pbExtract
           $pbSource = (Get-ChildItem -Path $pbExtract -Directory | Select-Object -First 1).FullName
 
-          $gtestZip = Join-Path $srcRoot "googletest-$($env:GOOGLETEST_TAG).zip"
+          $gtestZip = Join-Path $archiveRoot "googletest-$($env:GOOGLETEST_TAG).zip"
           Get-FileAtomically -Uri "https://github.com/google/googletest/archive/refs/tags/$($env:GOOGLETEST_TAG).zip" -OutFile $gtestZip
           $gtestExtract = Join-Path $srcRoot "gtest-src"
           Expand-ZipWithTar -Archive $gtestZip -Dest $gtestExtract
@@ -317,13 +390,15 @@ jobs:
           Write-Host "=== Static dependencies ready in $depsPrefix ==="
           Get-ChildItem -Path $depsLibDir -Filter "*.lib" | Select-Object -ExpandProperty Name
 
-      # libphonenumber as ONE shared library (geocoder included), dependencies bundled statically.
-      - name: Configure, build and install libphonenumber DLL (${{ matrix.arch }})
+      # libphonenumber as ONE shared library (geocoder included when enabled), dependencies bundled statically.
+      - name: Configure, build and install libphonenumber DLL (${{ matrix.arch }} - ${{ matrix.variant_suffix }})
         shell: pwsh
         env:
           TARGET_ARCH: ${{ matrix.arch }}
           CMAKE_ARCH: ${{ matrix.cmake_arch }}
           VCVARS_ARCH: ${{ matrix.vcvars_arch }}
+          BUILD_GEOCODER: ${{ matrix.build_geocoder }}
+          VARIANT_SUFFIX: ${{ matrix.variant_suffix }}
           WIN7_TARGET: ${{ inputs.win7_target }}
           SKIP_CTEST: ${{ matrix.skip_ctest }}
         run: |
@@ -332,14 +407,16 @@ jobs:
           $arch = $env:TARGET_ARCH
           $cmakeArch = $env:CMAKE_ARCH
           $vcvarsArch = $env:VCVARS_ARCH
+          $buildGeocoder = if ($env:BUILD_GEOCODER -eq "true") { "ON" } else { "OFF" }
+          $variantSuffix = $env:VARIANT_SUFFIX
           $cfg = "Release"
           $ws = $env:GITHUB_WORKSPACE
           $srcDir = Join-Path $ws "external\libphonenumber\cpp"
           $depsPrefix = Join-Path $env:RUNNER_TEMP "lpn-deps-$arch-$cfg"
           $libDir = Join-Path $depsPrefix "lib"
           $incDir = Join-Path $depsPrefix "include"
-          $buildDir = Join-Path $ws "build-win-$arch-$cfg"
-          $installDir = Join-Path $ws "install-win-$arch-$cfg"
+          $buildDir = Join-Path $ws "build-win-$arch-$cfg-$variantSuffix"
+          $installDir = Join-Path $ws "install-win-$arch-$cfg-$variantSuffix"
 
           # Clear read-only attributes and remove stale generated protobuf files in the source tree
           Get-ChildItem -Path $srcDir -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object {
@@ -414,7 +491,7 @@ jobs:
           $gtestConfig = Get-ChildItem -Path $depsPrefix -Filter "GTestConfig.cmake" -Recurse | Select-Object -First 1
           $protoc = Get-ChildItem -Path $depsPrefix -Filter "protoc.exe" -Recurse | Select-Object -First 1
 
-          & cmake -S $srcDir -B $buildDir -G "Visual Studio 17 2022" -A $cmakeArch "-DCMAKE_INSTALL_PREFIX=$installDir" "-DCMAKE_PREFIX_PATH=$depsPrefix" -DCMAKE_CXX_STANDARD=17 -DABSL_PROPAGATE_CXX_STD=ON "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL" "-DCMAKE_C_FLAGS=$cFlags" "-DCMAKE_CXX_FLAGS=$cxxFlags" "-DCMAKE_SHARED_LINKER_FLAGS=$sharedLinkFlags" -DCMAKE_WINDOWS_EXPORT_ALL_SYMBOLS=ON -DBUILD_SHARED_LIBS=ON -DBUILD_STATIC_LIB=OFF -DBUILD_GEOCODER=ON -DUSE_BOOST=OFF -DUSE_STDMUTEX=ON "-DICU_ROOT=$depsPrefix" "-DICU_I18N_INCLUDE_DIR=$incDir" "-DICU_I18N_LIB=$(Join-Path $libDir 'i18n.lib');$(Join-Path $libDir 'icudt.lib')" "-DICU_UC_INCLUDE_DIR=$incDir" "-DICU_UC_LIB=$(Join-Path $libDir 'common.lib')" "-Dabsl_DIR=$($abslConfig.Directory.FullName)" "-DGTest_DIR=$($gtestConfig.Directory.FullName)" "-DPROTOC_EXECUTABLE=$($protoc.FullName)"
+          & cmake -S $srcDir -B $buildDir -G "Visual Studio 17 2022" -A $cmakeArch "-DCMAKE_INSTALL_PREFIX=$installDir" "-DCMAKE_PREFIX_PATH=$depsPrefix" -DCMAKE_CXX_STANDARD=17 -DABSL_PROPAGATE_CXX_STD=ON "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL" "-DCMAKE_C_FLAGS=$cFlags" "-DCMAKE_CXX_FLAGS=$cxxFlags" "-DCMAKE_SHARED_LINKER_FLAGS=$sharedLinkFlags" -DCMAKE_WINDOWS_EXPORT_ALL_SYMBOLS=ON -DBUILD_SHARED_LIBS=ON -DBUILD_STATIC_LIB=OFF "-DBUILD_GEOCODER=$buildGeocoder" -DUSE_BOOST=OFF -DUSE_STDMUTEX=ON "-DICU_ROOT=$depsPrefix" "-DICU_I18N_INCLUDE_DIR=$incDir" "-DICU_I18N_LIB=$(Join-Path $libDir 'i18n.lib');$(Join-Path $libDir 'icudt.lib')" "-DICU_UC_INCLUDE_DIR=$incDir" "-DICU_UC_LIB=$(Join-Path $libDir 'common.lib')" "-Dabsl_DIR=$($abslConfig.Directory.FullName)" "-DGTest_DIR=$($gtestConfig.Directory.FullName)" "-DPROTOC_EXECUTABLE=$($protoc.FullName)"
           if ($LASTEXITCODE -ne 0) { throw "libphonenumber configure failed" }
 
           # --parallel 2 is the runner limit; it succeeded in verification.
@@ -442,6 +519,8 @@ jobs:
           Get-ChildItem -Path $installDir -Filter "*.dll" -Recurse | ForEach-Object {
             Write-Host "=== Dependents for $($_.FullName) ==="
             & $dumpbin /dependents $_.FullName
+            Write-Host "=== Exported Locale symbols (if any) for $($_.FullName) ==="
+            & $dumpbin /exports $_.FullName | Select-String -Pattern "Locale"
             if ($env:WIN7_TARGET -eq "true") {
               Write-Host "=== Win8+ API scan ==="
               & $dumpbin /imports $_.FullName | Select-String -Pattern "GetSystemTimePreciseAsFileTime|InitializeSRWLock|AcquireSRWLock|CreateFile2|GetTickCount64"
@@ -462,38 +541,60 @@ jobs:
           $consumerDefs = @("/DWIN32", "/DNOMINMAX", "/DU_STATIC_IMPLEMENTATION", "/DI18N_PHONENUMBERS_USE_STDMUTEX")
           if ($env:WIN7_TARGET -eq "true") { $consumerDefs += @("/D_WIN32_WINNT=0x0601", "/DWINVER=0x0601") }
 
-          $consumerDir = Join-Path $env:RUNNER_TEMP "consumer-$arch"
+          $depLibs = @(Get-ChildItem -Path $libDir -Filter "*.lib" | Where-Object {
+            $_.Name -notlike "gtest*" -and $_.Name -notlike "gmock*" -and
+            $_.Name -notlike "libprotoc*" -and $_.Name -notlike "libprotobuf-lite*"
+          } | ForEach-Object { $_.FullName })
+
+          $consumerDir = Join-Path $env:RUNNER_TEMP "consumer-$arch-$variantSuffix"
           New-Item -ItemType Directory -Path $consumerDir -Force | Out-Null
-          $consumerSrc = @'
-          #include <iostream>
-          #include <phonenumbers/phonenumberutil.h>
-          #include <phonenumbers/geocoding/phonenumber_offline_geocoder.h>
-          using namespace i18n::phonenumbers;
-          int main() {
-            PhoneNumberUtil* util = PhoneNumberUtil::GetInstance();
-            PhoneNumber number;
-            if (util->Parse("+16502530000", "US", &number) != PhoneNumberUtil::NO_PARSING_ERROR) return 1;
-            std::string e164;
-            util->Format(number, PhoneNumberUtil::E164, &e164);
-            PhoneNumberOfflineGeocoder geocoder;
-            std::string desc = geocoder.GetDescriptionForNumber(number, "en");
-            std::cout << "e164=" << e164 << " geo=" << desc << std::endl;
-            return (util->IsValidNumber(number) && e164 == "+16502530000" && !desc.empty()) ? 0 : 2;
+          if ($buildGeocoder -eq "ON") {
+            $consumerSrc = @'
+            #include <iostream>
+            #include <phonenumbers/phonenumberutil.h>
+            #include <phonenumbers/geocoding/phonenumber_offline_geocoder.h>
+            using namespace i18n::phonenumbers;
+            int main() {
+              PhoneNumberUtil* util = PhoneNumberUtil::GetInstance();
+              PhoneNumber number;
+              if (util->Parse("+16502530000", "US", &number) != PhoneNumberUtil::NO_PARSING_ERROR) return 1;
+              std::string e164;
+              util->Format(number, PhoneNumberUtil::E164, &e164);
+              PhoneNumberOfflineGeocoder geocoder;
+              std::string desc = geocoder.GetDescriptionForNumber(number, "en");
+              std::cout << "e164=" << e164 << " geo=" << desc << std::endl;
+              return (util->IsValidNumber(number) && e164 == "+16502530000" && !desc.empty()) ? 0 : 2;
+            }
+            '@
+          } else {
+            $consumerSrc = @'
+            #include <iostream>
+            #include <phonenumbers/phonenumberutil.h>
+            using namespace i18n::phonenumbers;
+            int main() {
+              PhoneNumberUtil* util = PhoneNumberUtil::GetInstance();
+              PhoneNumber number;
+              if (util->Parse("+16502530000", "US", &number) != PhoneNumberUtil::NO_PARSING_ERROR) return 1;
+              std::string e164;
+              util->Format(number, PhoneNumberUtil::E164, &e164);
+              std::cout << "e164=" << e164 << std::endl;
+              return (util->IsValidNumber(number) && e164 == "+16502530000") ? 0 : 2;
+            }
+            '@
           }
-          '@
           Set-Content -Path (Join-Path $consumerDir "main.cpp") -Value $consumerSrc -Encoding ascii
           Push-Location $consumerDir
           try {
-            & cl.exe /nologo /EHsc /MD /std:c++17 /utf-8 @consumerDefs "/I$(Join-Path $installDir 'include')" "/I$incDir" main.cpp /link "/LIBPATH:$installedLibDir" $importLib.Name advapi32.lib /OUT:consumer.exe
+            & cl.exe /nologo /EHsc /MD /std:c++17 /utf-8 @consumerDefs "/I$(Join-Path $installDir 'include')" "/I$incDir" main.cpp /link "/LIBPATH:$installedLibDir" $importLib.Name $depLibs advapi32.lib /OUT:consumer.exe
             if ($LASTEXITCODE -ne 0) { throw "consumer compile/link failed" }
             $env:PATH = "$(Join-Path $installDir 'bin');$env:PATH"
             & .\consumer.exe
             if ($LASTEXITCODE -ne 0) { throw "consumer run failed" }
           } finally { Pop-Location }
 
-      - name: Upload Artifacts (${{ matrix.arch }})
+      - name: Upload Artifacts (${{ matrix.arch }} - ${{ matrix.variant_suffix }})
         uses: actions/upload-artifact@v4
         with:
-          name: libphonenumber-win-${{ matrix.arch }}-Release
-          path: install-win-${{ matrix.arch }}-*/
+          name: libphonenumber-win-${{ matrix.arch }}-Release-${{ matrix.variant_suffix }}
+          path: install-win-${{ matrix.arch }}-Release-${{ matrix.variant_suffix }}/
           if-no-files-found: error
