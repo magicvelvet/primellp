@@ -16,6 +16,10 @@
 
 cmake_minimum_required (VERSION 3.11)
 
+if (POLICY CMP0091)
+  cmake_policy (SET CMP0091 NEW)
+endif ()
+
 project (libphonenumber VERSION 9.0.0)
 
 if (32BIT)
