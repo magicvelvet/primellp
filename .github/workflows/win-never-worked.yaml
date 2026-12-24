@@ -1,0 +1,478 @@
+name: win-never-worked
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git branch, tag, or commit SHA to build (leave blank for selected branch/commit)"
+        required: false
+        default: ""
+        type: string
+      libphonenumber_ref:
+        description: "Upstream google/libphonenumber tag or branch (e.g. v8.13.50 or master)"
+        required: true
+        default: "master"
+        type: string
+      targets:
+        description: "Target architectures to build"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - x86
+          - x64
+          - ARM64
+      configurations:
+        description: "Build configuration(s) (e.g. Release or Release;Debug)"
+        required: true
+        default: "Release"
+        type: string
+      protobuf_version:
+        description: "Protobuf release tag without leading v (e.g. 3.21.12 or 29.3)"
+        required: true
+        default: "3.21.12"
+        type: string
+      abseil_version:
+        description: "Abseil release tag (e.g. 20220623.1)"
+        required: true
+        default: "20220623.1"
+        type: string
+      icu_tag:
+        description: "ICU release tag (e.g. release-74-2)"
+        required: true
+        default: "release-74-2"
+        type: string
+      googletest_tag:
+        description: "GoogleTest release tag (e.g. v1.14.0)"
+        required: true
+        default: "v1.14.0"
+        type: string
+      win7_target:
+        description: "Set Windows 7 target macros (_WIN32_WINNT=0x0601, WINVER=0x0601) and inspect DLL imports"
+        required: true
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+jobs:
+  prepare:
+    runs-on: windows-2022
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - id: set-matrix
+        shell: pwsh
+        run: |
+          $selected = "${{ inputs.targets }}"
+          if ($selected -eq "all") {
+            $archs = @("x86", "x64", "ARM64")
+          } else {
+            $archs = @($selected)
+          }
+
+          $entries = foreach ($arch in $archs) {
+            switch ($arch) {
+              "x86" {
+                @{
+                  arch = "x86"
+                  cmake_arch = "Win32"
+                  vcpkg_triplet = "x86-windows-static"
+                  toolset = ""
+                  skip_ctest = "false"
+                }
+              }
+              "x64" {
+                @{
+                  arch = "x64"
+                  cmake_arch = "x64"
+                  vcpkg_triplet = "x64-windows-static"
+                  toolset = ""
+                  skip_ctest = "false"
+                }
+              }
+              "ARM64" {
+                @{
+                  arch = "ARM64"
+                  cmake_arch = "ARM64"
+                  vcpkg_triplet = "arm64-windows-static"
+                  toolset = ""
+                  skip_ctest = "true"
+                }
+              }
+            }
+          }
+
+          $matrix = @{ include = @($entries) } | ConvertTo-Json -Depth 10 -Compress
+          "matrix=$matrix" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+  build:
+    needs: prepare
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 1
+
+      - name: Checkout libphonenumber
+        uses: actions/checkout@v4
+        with:
+          repository: google/libphonenumber
+          ref: ${{ inputs.libphonenumber_ref }}
+          path: external/libphonenumber
+          fetch-depth: 1
+
+      # Static dependencies: ICU (static libs + bundled data), Abseil, Protobuf, GoogleTest.
+      # Everything goes into RUNNER_TEMP\lpn-deps-<arch>-Release.
+      - name: Build static ICU, Abseil, Protobuf and GoogleTest (${{ matrix.arch }})
+        shell: pwsh
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          CMAKE_ARCH: ${{ matrix.cmake_arch }}
+          WIN7_TARGET: ${{ inputs.win7_target }}
+          CONFIGURATIONS: ${{ inputs.configurations }}
+          ICU_TAG: ${{ inputs.icu_tag }}
+          ABSEIL_VERSION: ${{ inputs.abseil_version }}
+          PROTOBUF_VERSION: ${{ inputs.protobuf_version }}
+          GOOGLETEST_TAG: ${{ inputs.googletest_tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"   # much faster Invoke-WebRequest downloads
+
+          $arch = $env:TARGET_ARCH
+          $cmakeArch = $env:CMAKE_ARCH
+          $cfg = "Release"   # only Release is built, see note 10
+          $cfgs = @($env:CONFIGURATIONS.Split(";", [System.StringSplitOptions]::RemoveEmptyEntries) | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+          if (($cfgs | Where-Object { $_ -ne "Release" }).Count -gt 0) {
+            Write-Warning "Only Release is built by this workflow; other configurations are ignored."
+          }
+
+          $commonDefs = "/DWIN32_LEAN_AND_MEAN /DNOMINMAX /DWIN32"
+          if ($env:WIN7_TARGET -eq "true") { $commonDefs = "$commonDefs /D_WIN32_WINNT=0x0601 /DWINVER=0x0601" }
+
+          $vsInstallPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.Component.MSBuild -property installationPath | Select-Object -First 1
+          $msbuildExe = Join-Path $vsInstallPath "MSBuild\Current\Bin\amd64\msbuild.exe"
+          $vcTools = Get-ChildItem -Path (Join-Path $vsInstallPath "VC\Tools\MSVC") -Directory | Sort-Object Name -Descending | Select-Object -First 1
+          $libExe = Join-Path $vcTools.FullName "bin\Hostx64\x64\lib.exe"
+          Write-Host "Using MSBuild: $msbuildExe"
+          Write-Host "Using lib.exe: $libExe"
+
+          function Remove-ResMembersFromLib {
+            param([string]$LibPath, [string]$LibTool)
+            if (-not (Test-Path $LibPath)) { return }
+            $members = & $LibTool /NOLOGO /LIST $LibPath 2>$null
+            foreach ($m in $members) {
+              $trimmed = $m.Trim()
+              if ($trimmed -match "\.res$") {
+                & $LibTool /NOLOGO "/REMOVE:$trimmed" $LibPath
+                if ($LASTEXITCODE -ne 0) { throw "lib /REMOVE failed for $trimmed" }
+              }
+            }
+          }
+
+          # tar.exe reads zip files; Expand-Archive failed on the build host.
+          function Expand-ZipWithTar {
+            param([string]$Archive, [string]$Dest)
+            if (-not (Test-Path $Dest)) {
+              New-Item -ItemType Directory -Path $Dest -Force | Out-Null
+              tar.exe -xf $Archive -C $Dest
+              if ($LASTEXITCODE -ne 0) { throw "tar failed for $Archive" }
+            }
+          }
+
+          $srcRoot = Join-Path $env:RUNNER_TEMP "lpn-src-$arch"
+          $depsPrefix = Join-Path $env:RUNNER_TEMP "lpn-deps-$arch-$cfg"
+          $depsLibDir = Join-Path $depsPrefix "lib"
+          $depsIncDir = Join-Path $depsPrefix "include"
+          New-Item -ItemType Directory -Path $srcRoot, $depsPrefix, $depsLibDir, $depsIncDir, (Join-Path $depsPrefix "bin") -Force | Out-Null
+
+          $direntHeader = Join-Path $srcRoot "dirent.h"
+          if (-not (Test-Path $direntHeader)) {
+            Invoke-WebRequest -Uri "https://raw.githubusercontent.com/tronkko/dirent/master/include/dirent.h" -OutFile $direntHeader
+          }
+          Copy-Item -Path $direntHeader -Destination (Join-Path $depsIncDir "dirent.h") -Force
+
+          # ---- Sources at the requested versions ----
+          $icuZip = Join-Path $srcRoot "icu-$($env:ICU_TAG).zip"
+          if (-not (Test-Path $icuZip)) { Invoke-WebRequest -Uri "https://github.com/unicode-org/icu/archive/refs/tags/$($env:ICU_TAG).zip" -OutFile $icuZip }
+          $icuExtract = Join-Path $srcRoot "icu-src"
+          Expand-ZipWithTar -Archive $icuZip -Dest $icuExtract
+          $icu4cPristine = Join-Path (Get-ChildItem -Path $icuExtract -Directory | Select-Object -First 1).FullName "icu4c"
+
+          $abslZip = Join-Path $srcRoot "abseil-$($env:ABSEIL_VERSION).zip"
+          if (-not (Test-Path $abslZip)) { Invoke-WebRequest -Uri "https://github.com/abseil/abseil-cpp/archive/refs/tags/$($env:ABSEIL_VERSION).zip" -OutFile $abslZip }
+          $abslExtract = Join-Path $srcRoot "absl-src"
+          Expand-ZipWithTar -Archive $abslZip -Dest $abslExtract
+          $abslSource = (Get-ChildItem -Path $abslExtract -Directory | Select-Object -First 1).FullName
+
+          # Protobuf: the release asset protobuf-cpp-<ver>.zip is not published for every tag,
+          # so the GitHub tag source archive (contains the CMake project) is used.
+          $pbTag = "v$($env:PROTOBUF_VERSION)"
+          $pbZip = Join-Path $srcRoot "protobuf-$($env:PROTOBUF_VERSION).zip"
+          if (-not (Test-Path $pbZip)) { Invoke-WebRequest -Uri "https://github.com/protocolbuffers/protobuf/archive/refs/tags/$pbTag.zip" -OutFile $pbZip }
+          $pbExtract = Join-Path $srcRoot "pb-src"
+          Expand-ZipWithTar -Archive $pbZip -Dest $pbExtract
+          $pbSource = (Get-ChildItem -Path $pbExtract -Directory | Select-Object -First 1).FullName
+
+          $gtestZip = Join-Path $srcRoot "googletest-$($env:GOOGLETEST_TAG).zip"
+          if (-not (Test-Path $gtestZip)) { Invoke-WebRequest -Uri "https://github.com/google/googletest/archive/refs/tags/$($env:GOOGLETEST_TAG).zip" -OutFile $gtestZip }
+          $gtestExtract = Join-Path $srcRoot "gtest-src"
+          Expand-ZipWithTar -Archive $gtestZip -Dest $gtestExtract
+          $gtestSource = (Get-ChildItem -Path $gtestExtract -Directory | Select-Object -First 1).FullName
+
+          # ---- ICU step 1: standard (unpatched) MSVC build, used ONLY to produce the ICU data object ----
+          # The data is produced by pkgdata as source\data\out\tmp\icudt74l_dat.obj (symbol icudt74_dat).
+          # The whole allinone solution is needed because the data build needs the ICU tools.
+          $icuStd = Join-Path $srcRoot "icu-std-$arch"
+          if (Test-Path $icuStd) { Remove-Item $icuStd -Recurse -Force }
+          Copy-Item -Path $icu4cPristine -Destination $icuStd -Recurse -Force
+          & $msbuildExe (Join-Path $icuStd "source\allinone\allinone.sln") "/p:Configuration=Release" "/p:Platform=$cmakeArch" "/m:2" "/v:normal"
+          if ($LASTEXITCODE -ne 0) { throw "standard ICU build failed" }
+          $dataObj = Get-ChildItem -Path (Join-Path $icuStd "source\data\out") -Recurse -Filter "icudt*_dat.obj" | Select-Object -First 1
+          if (-not $dataObj) { throw "ICU data object icudt*_dat.obj was not produced" }
+          # The object is wrapped into a static library so it is bundled like the other deps.
+          & $libExe /NOLOGO "/OUT:$(Join-Path $depsLibDir 'icudt.lib')" $dataObj.FullName
+          if ($LASTEXITCODE -ne 0) { throw "lib.exe failed for ICU data" }
+
+          # ---- ICU step 2: static common/i18n (U_STATIC_IMPLEMENTATION, DLL-free) ----
+          $icuCfgDir = Join-Path $srcRoot "icu-static-$arch"
+          if (Test-Path $icuCfgDir) { Remove-Item $icuCfgDir -Recurse -Force }
+          Copy-Item -Path $icu4cPristine -Destination $icuCfgDir -Recurse -Force
+          $icuStaticProjects = @("common.vcxproj", "i18n.vcxproj", "stubdata.vcxproj")
+          Get-ChildItem -Path (Join-Path $icuCfgDir "source") -Filter "*.vcxproj" -Recurse | ForEach-Object {
+            $vcxproj = $_.FullName
+            [xml]$xml = Get-Content -Path $vcxproj
+            $mgr = New-Object System.Xml.XmlNamespaceManager($xml.NameTable)
+            $mgr.AddNamespace("ms", $xml.DocumentElement.NamespaceURI)
+            $modified = $false
+            if ($icuStaticProjects -contains $_.Name) {
+              foreach ($cn in $xml.SelectNodes("//ms:ConfigurationType", $mgr)) {
+                if ($cn.InnerText -eq "DynamicLibrary") { $cn.InnerText = "StaticLibrary"; $modified = $true }
+              }
+            }
+            foreach ($dn in $xml.SelectNodes("//ms:ItemDefinitionGroup/ms:ClCompile/ms:PreprocessorDefinitions", $mgr)) {
+              $cur = $dn.InnerText
+              if ($cur -notmatch "U_STATIC_IMPLEMENTATION") { $dn.InnerText = "U_STATIC_IMPLEMENTATION;$cur"; $modified = $true }
+              if ($cur -notmatch "U_CHARSET_IS_UTF8") { $dn.InnerText = "U_CHARSET_IS_UTF8;$($dn.InnerText)"; $modified = $true }
+            }
+            if ($modified) { $xml.Save($vcxproj) }
+          }
+          & $msbuildExe (Join-Path $icuCfgDir "source\allinone\allinone.sln") "-t:common;i18n;stubdata" "/p:Configuration=Release" "/p:Platform=$cmakeArch" "/p:RuntimeLibrary=MultiThreadedDLL" "/p:BuildProjectReferences=false" "/p:AdditionalOptions=$commonDefs /utf-8" "/m:2" "/v:normal"
+          if ($LASTEXITCODE -ne 0) { throw "static ICU build failed" }
+          Copy-Item -Path (Join-Path $icuCfgDir "include\*") -Destination $depsIncDir -Recurse -Force
+          # stubdata.lib is NOT copied: it defines icudt74_dat too and would clash with icudt.lib.
+          foreach ($n in @("common.lib", "i18n.lib")) {
+            $f = Get-ChildItem -Path $icuCfgDir -Filter $n -Recurse | Select-Object -First 1
+            if (-not $f) { throw "static ICU library $n was not built" }
+            $dest = Join-Path $depsLibDir $n
+            Copy-Item -Path $f.FullName -Destination $dest -Force
+            Remove-ResMembersFromLib -LibPath $dest -LibTool $libExe
+          }
+
+          # ---- Abseil (static) ----
+          $abslBuild = Join-Path $srcRoot "build-absl-$arch-$cfg"
+          if (Test-Path $abslBuild) { Remove-Item $abslBuild -Recurse -Force }
+          & cmake -S $abslSource -B $abslBuild -G "Visual Studio 17 2022" -A $cmakeArch "-DCMAKE_INSTALL_PREFIX=$depsPrefix" -DCMAKE_CXX_STANDARD=17 -DABSL_PROPAGATE_CXX_STD=ON "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL" "-DCMAKE_C_FLAGS=/MD $commonDefs /utf-8" "-DCMAKE_CXX_FLAGS=/MD $commonDefs /EHsc /Zc:__cplusplus /utf-8" -DBUILD_SHARED_LIBS=OFF -DABSL_BUILD_TESTING=OFF
+          if ($LASTEXITCODE -ne 0) { throw "Abseil configure failed" }
+          & cmake --build $abslBuild --config $cfg --target install --parallel 2 --verbose
+          if ($LASTEXITCODE -ne 0) { throw "Abseil build failed" }
+
+          # ---- Protobuf (static, uses the Abseil package from $depsPrefix) ----
+          $pbBuild = Join-Path $srcRoot "build-pb-$arch-$cfg"
+          if (Test-Path $pbBuild) { Remove-Item $pbBuild -Recurse -Force }
+          & cmake -S $pbSource -B $pbBuild -G "Visual Studio 17 2022" -A $cmakeArch "-DCMAKE_INSTALL_PREFIX=$depsPrefix" "-DCMAKE_PREFIX_PATH=$depsPrefix" -DCMAKE_CXX_STANDARD=17 "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL" "-DCMAKE_C_FLAGS=/MD $commonDefs /utf-8" "-DCMAKE_CXX_FLAGS=/MD $commonDefs /EHsc /Zc:__cplusplus /utf-8" -DBUILD_SHARED_LIBS=OFF -Dprotobuf_MSVC_STATIC_RUNTIME=OFF -Dprotobuf_BUILD_TESTS=OFF -Dprotobuf_BUILD_PROTOC_BINARIES=ON -Dprotobuf_ABSL_PROVIDER=package
+          if ($LASTEXITCODE -ne 0) { throw "Protobuf configure failed" }
+          & cmake --build $pbBuild --config $cfg --target install --parallel 2 --verbose
+          if ($LASTEXITCODE -ne 0) { throw "Protobuf build failed" }
+          Get-ChildItem -Path $depsLibDir -Filter "libprotobuf*.lib" | Where-Object { $_.Name -notlike "libprotobuf-lite*" } | ForEach-Object { Remove-ResMembersFromLib -LibPath $_.FullName -LibTool $libExe }
+
+          # ---- GoogleTest (static, for the libphonenumber test executable) ----
+          $gtestBuild = Join-Path $srcRoot "build-gtest-$arch-$cfg"
+          if (Test-Path $gtestBuild) { Remove-Item $gtestBuild -Recurse -Force }
+          & cmake -S $gtestSource -B $gtestBuild -G "Visual Studio 17 2022" -A $cmakeArch "-DCMAKE_INSTALL_PREFIX=$depsPrefix" -DCMAKE_CXX_STANDARD=17 "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL" -Dgtest_force_shared_crt=ON "-DCMAKE_C_FLAGS=/MD $commonDefs /utf-8" "-DCMAKE_CXX_FLAGS=/MD $commonDefs /EHsc /Zc:__cplusplus /utf-8" -DBUILD_SHARED_LIBS=OFF -DBUILD_GMOCK=ON -DINSTALL_GTEST=ON
+          if ($LASTEXITCODE -ne 0) { throw "GoogleTest configure failed" }
+          & cmake --build $gtestBuild --config $cfg --target install --parallel 2 --verbose
+          if ($LASTEXITCODE -ne 0) { throw "GoogleTest build failed" }
+
+          Write-Host "=== Static dependencies ready in $depsPrefix ==="
+          Get-ChildItem -Path $depsLibDir -Filter "*.lib" | Select-Object -ExpandProperty Name
+
+      # libphonenumber as ONE shared library (geocoder included), dependencies bundled statically.
+      - name: Configure, build and install libphonenumber DLL (${{ matrix.arch }})
+        shell: pwsh
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          CMAKE_ARCH: ${{ matrix.cmake_arch }}
+          WIN7_TARGET: ${{ inputs.win7_target }}
+          SKIP_CTEST: ${{ matrix.skip_ctest }}
+          CONFIGURATIONS: ${{ inputs.configurations }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $arch = $env:TARGET_ARCH
+          $cmakeArch = $env:CMAKE_ARCH
+          $cfg = "Release"
+          $ws = $env:GITHUB_WORKSPACE
+          $srcDir = Join-Path $ws "external\libphonenumber\cpp"
+          $depsPrefix = Join-Path $env:RUNNER_TEMP "lpn-deps-$arch-$cfg"
+          $libDir = Join-Path $depsPrefix "lib"
+          $incDir = Join-Path $depsPrefix "include"
+          $buildDir = Join-Path $ws "build-win-$arch-$cfg"
+          $installDir = Join-Path $ws "install-win-$arch-$cfg"
+
+          # Clear read-only attributes and remove stale generated protobuf files in the source tree
+          Get-ChildItem -Path $srcDir -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object {
+            if ($_.Attributes -band [System.IO.FileAttributes]::ReadOnly) { $_.Attributes = $_.Attributes -bxor [System.IO.FileAttributes]::ReadOnly }
+          }
+          Get-ChildItem -Path (Join-Path $srcDir "src\phonenumbers") -Filter "*.pb.*" -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+
+          # ---- Source patch 1: geocoder sources go into the phonenumber shared library ----
+          # The upstream geocoding-shared target did not link phonenumber symbols and would
+          # carry a second copy of ICU/protobuf/absl. One DLL avoids both problems.
+          $cm = Join-Path $srcDir "CMakeLists.txt"
+          $t = [IO.File]::ReadAllText($cm)
+          if ($t -notmatch "PATCH \(Windows/DLL\)") {
+            $i = $t.IndexOf("if (BUILD_SHARED_LIBS)")
+            $j = $t.IndexOf("# Build testing library")
+            if ($i -lt 0 -or $j -lt 0) { throw "CMakeLists.txt shared block markers not found" }
+            $j2 = $t.LastIndexOf("#---", $j)
+            $lines = @(
+              'if (BUILD_SHARED_LIBS)',
+              '  # Build a shared library (with -fPIC).',
+              '  # PATCH (Windows/DLL): when BUILD_GEOCODER is ON, the geocoding sources are compiled',
+              '  # into the same shared library as libphonenumber (see workflow note 1).',
+              '  set (SHARED_SOURCES ${SOURCES})',
+              '  if (BUILD_GEOCODER)',
+              '    list (APPEND SHARED_SOURCES ${GEOCODING_SOURCES})',
+              '  endif ()',
+              '  add_library (phonenumber-shared SHARED ${SHARED_SOURCES})',
+              '  target_link_libraries (phonenumber-shared ${LIBRARY_DEPS})',
+              '  target_include_directories(phonenumber-shared PUBLIC $<INSTALL_INTERFACE:include>)',
+              '',
+              '  set_target_properties (phonenumber-shared',
+              '    PROPERTIES',
+              '      OUTPUT_NAME "phonenumber"',
+              '      PREFIX "lib"',
+              '      SOVERSION ${libphonenumber_VERSION_MAJOR}',
+              '      VERSION ${libphonenumber_VERSION_MAJOR}.${libphonenumber_VERSION_MINOR})',
+              '',
+              '  if (USE_ICU_REGEXP AND USE_ALTERNATE_FORMATS)',
+              '   add_dependencies (phonenumber-shared ${ALT_FORMAT_METADATA_TARGET})',
+              '  endif ()',
+              '',
+              '  if (BUILD_GEOCODER)',
+              '    add_dependencies (phonenumber-shared generate_geocoding_data)',
+              '  endif ()',
+              'endif ()',
+              ''
+            )
+            $t = $t.Substring(0, $i) + (($lines -join "`n") + "`n") + $t.Substring($j2)
+            $t = $t.Replace("list (APPEND BUILT_LIBS geocoding-shared)", "# geocoding is part of phonenumber-shared (PATCH)")
+            # ---- Source patch 2: the geocoding example linked a target that does not exist ----
+            $t = $t.Replace("target_link_libraries (geocoding_test_program geocoding phonenumber)", "# PATCH: geocoding is inside phonenumber-shared`n    target_link_libraries (geocoding_test_program phonenumber-shared)")
+            [IO.File]::WriteAllText($cm, $t)
+            Write-Host "CMakeLists.txt patched"
+          }
+
+          if (Test-Path $buildDir) { Remove-Item $buildDir -Recurse -Force }
+          if (Test-Path $installDir) { Remove-Item $installDir -Recurse -Force }
+
+          $cFlags = "/MD /DWIN32_LEAN_AND_MEAN /DNOMINMAX /DWIN32 /DU_STATIC_IMPLEMENTATION /utf-8 /I`"$incDir`""
+          $cxxFlags = "/MD /DWIN32_LEAN_AND_MEAN /DNOMINMAX /DWIN32 /DU_STATIC_IMPLEMENTATION /EHsc /Zc:__cplusplus /utf-8 /DI18N_PHONENUMBERS_USE_STDMUTEX /I`"$incDir`""
+          if ($env:WIN7_TARGET -eq "true") { $cFlags += " /D_WIN32_WINNT=0x0601 /DWINVER=0x0601"; $cxxFlags += " /D_WIN32_WINNT=0x0601 /DWINVER=0x0601" }
+
+          # Every static dependency is whole-archived into the DLL, so the DLL has no third-party DLL imports.
+          # protobuf descriptors and the ICU data object are only found this way.
+          $staticLibs = Get-ChildItem -Path $libDir -Filter "*.lib" | Where-Object {
+            $_.Name -notlike "absl_test*" -and $_.Name -notlike "gmock*" -and $_.Name -notlike "gtest*" -and
+            $_.Name -notlike "libprotobuf-lite*" -and $_.Name -notlike "libprotoc*"
+          }
+          $sharedLinkFlags = (($staticLibs | ForEach-Object { "/WHOLEARCHIVE:$($_.FullName)" }) -join " ")
+
+          $abslConfig = Get-ChildItem -Path $depsPrefix -Filter "abslConfig.cmake" -Recurse | Select-Object -First 1
+          $gtestConfig = Get-ChildItem -Path $depsPrefix -Filter "GTestConfig.cmake" -Recurse | Select-Object -First 1
+          $protoc = Get-ChildItem -Path $depsPrefix -Filter "protoc.exe" -Recurse | Select-Object -First 1
+
+          & cmake -S $srcDir -B $buildDir -G "Visual Studio 17 2022" -A $cmakeArch "-DCMAKE_INSTALL_PREFIX=$installDir" "-DCMAKE_PREFIX_PATH=$depsPrefix" -DCMAKE_CXX_STANDARD=17 -DABSL_PROPAGATE_CXX_STD=ON "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL" "-DCMAKE_C_FLAGS=$cFlags" "-DCMAKE_CXX_FLAGS=$cxxFlags" "-DCMAKE_SHARED_LINKER_FLAGS=$sharedLinkFlags" -DCMAKE_WINDOWS_EXPORT_ALL_SYMBOLS=ON -DBUILD_SHARED_LIBS=ON -DBUILD_STATIC_LIB=OFF -DBUILD_GEOCODER=ON -DUSE_BOOST=OFF -DUSE_STDMUTEX=ON "-DICU_ROOT=$depsPrefix" "-DICU_I18N_INCLUDE_DIR=$incDir" "-DICU_I18N_LIB=$(Join-Path $libDir 'i18n.lib');$(Join-Path $libDir 'icudt.lib')" "-DICU_UC_INCLUDE_DIR=$incDir" "-DICU_UC_LIB=$(Join-Path $libDir 'common.lib')" "-Dabsl_DIR=$($abslConfig.Directory.FullName)" "-DGTest_DIR=$($gtestConfig.Directory.FullName)" "-DPROTOC_EXECUTABLE=$($protoc.FullName)"
+          if ($LASTEXITCODE -ne 0) { throw "libphonenumber configure failed" }
+
+          # --parallel 2 is the runner limit; it succeeded in verification.
+          & cmake --build $buildDir --config $cfg --parallel 2 --verbose
+          if ($LASTEXITCODE -ne 0) { throw "libphonenumber build failed" }
+
+          # The unit-test executable is run directly: this libphonenumber version registers no ctest tests.
+          if ($env:SKIP_CTEST -ne "true") {
+            $env:PATH = "$buildDir\$cfg;$env:PATH"
+            & "$buildDir\$cfg\libphonenumber_test.exe"
+            if ($LASTEXITCODE -ne 0) { throw "libphonenumber_test failed" }
+          }
+
+          & cmake --build $buildDir --config $cfg --target install --parallel 1
+          if ($LASTEXITCODE -ne 0) { throw "install failed" }
+
+          # The project's install rules do not install DLLs on Windows: copy the DLL to bin\
+          New-Item -ItemType Directory -Path (Join-Path $installDir "bin") -Force | Out-Null
+          Copy-Item -Path (Join-Path $buildDir "$cfg\*.dll") -Destination (Join-Path $installDir "bin") -Force
+
+          # ---- Verification: run-time imports and exports ----
+          $vsInstallPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.Component.MSBuild -property installationPath | Select-Object -First 1
+          $vcTools = Get-ChildItem -Path (Join-Path $vsInstallPath "VC\Tools\MSVC") -Directory | Sort-Object Name -Descending | Select-Object -First 1
+          $dumpbin = Join-Path $vcTools.FullName "bin\Hostx64\x64\dumpbin.exe"
+          Get-ChildItem -Path $installDir -Filter "*.dll" -Recurse | ForEach-Object {
+            Write-Host "=== Dependents for $($_.FullName) ==="
+            & $dumpbin /dependents $_.FullName
+            if ($env:WIN7_TARGET -eq "true") {
+              Write-Host "=== Win8+ API scan ==="
+              & $dumpbin /imports $_.FullName | Select-String -Pattern "GetSystemTimePreciseAsFileTime|InitializeSRWLock|AcquireSRWLock|CreateFile2|GetTickCount64"
+            }
+          }
+
+          # Consumer check: compile a tiny program against the installed headers and DLL.
+          $vcvars = Join-Path $vsInstallPath "VC\Auxiliary\Build\vcvars64.bat"
+          $envCmd = Join-Path $env:RUNNER_TEMP "vcvars-env.cmd"
+          Set-Content -Path $envCmd -Value @("@echo off", ('call "' + $vcvars + '" >nul'), "set") -Encoding ascii
+          & cmd.exe /c $envCmd | ForEach-Object { if ($_ -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($matches[1], $matches[2]) } }
+
+          $consumerDir = Join-Path $env:RUNNER_TEMP "consumer-$arch"
+          New-Item -ItemType Directory -Path $consumerDir -Force | Out-Null
+          $consumerSrc = @'
+          #include <iostream>
+          #include <phonenumbers/phonenumberutil.h>
+          #include <phonenumbers/geocoding/phonenumber_offline_geocoder.h>
+          using namespace i18n::phonenumbers;
+          int main() {
+            PhoneNumberUtil* util = PhoneNumberUtil::GetInstance();
+            PhoneNumber number;
+            if (util->Parse("+16502530000", "US", &number) != PhoneNumberUtil::NO_PARSING_ERROR) return 1;
+            std::string e164;
+            util->Format(number, PhoneNumberUtil::E164, &e164);
+            PhoneNumberOfflineGeocoder geocoder;
+            std::string desc = geocoder.GetDescriptionForNumber(number, "en");
+            std::cout << "e164=" << e164 << " geo=" << desc << std::endl;
+            return (util->IsValidNumber(number) && e164 == "+16502530000" && !desc.empty()) ? 0 : 2;
+          }
+          '@
+          Set-Content -Path (Join-Path $consumerDir "main.cpp") -Value $consumerSrc -Encoding ascii
+          $depLibs = @(Get-ChildItem -Path $libDir -Filter "*.lib" | Where-Object { $_.Name -notlike "gtest*" -and $_.Name -notlike "gmock*" -and $_.Name -notlike "libprotoc*" -and $_.Name -notlike "libprotobuf-lite*" } | ForEach-Object { $_.FullName })
+          Push-Location $consumerDir
+          try {
+            & cl.exe /nologo /EHsc /MD /std:c++17 /utf-8 /DWIN32 /DNOMINMAX /DU_STATIC_IMPLEMENTATION /DI18N_PHONENUMBERS_USE_STDMUTEX "/I$(Join-Path $installDir 'include')" "/I$incDir" main.cpp /link "/LIBPATH:$(Join-Path $installDir 'lib')" phonenumber.lib $depLibs advapi32.lib /OUT:consumer.exe
+            if ($LASTEXITCODE -ne 0) { throw "consumer compile/link failed" }
+            $env:PATH = "$(Join-Path $installDir 'bin');$env:PATH"
+            & .\consumer.exe
+            if ($LASTEXITCODE -ne 0) { throw "consumer run failed" }
+          } finally { Pop-Location }
+
+      - name: Upload Artifacts (${{ matrix.arch }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: libphonenumber-win-${{ matrix.arch }}-${{ inputs.configurations }}
+          path: install-win-${{ matrix.arch }}-*/
+          if-no-files-found: error
