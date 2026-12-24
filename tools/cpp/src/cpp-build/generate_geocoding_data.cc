@@ -16,10 +16,8 @@
 
 #include "cpp-build/generate_geocoding_data.h"
 
-#include <dirent.h>
 #include <errno.h>
 #include <locale>
-#include <sys/stat.h>
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -33,6 +31,16 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <dirent.h>
+#include <sys/stat.h>
+#endif
 
 #include "base/basictypes.h"
 
@@ -101,6 +109,28 @@ class DirEntry {
 // success.
 bool ListDirectory(const string& path, vector<DirEntry>* entries) {
   entries->clear();
+#ifdef _WIN32
+  const string search_path = path + "\\*";
+  WIN32_FIND_DATAA entry;
+  HANDLE dir = FindFirstFileA(search_path.c_str(), &entry);
+  if (dir == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+  do {
+    if (strcmp(entry.cFileName, ".") == 0 ||
+        strcmp(entry.cFileName, "..") == 0) {
+      continue;
+    }
+    const DirEntryKinds kind =
+        (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0
+            ? kDirectory
+            : kFile;
+    entries->push_back(DirEntry(entry.cFileName, kind));
+  } while (FindNextFileA(dir, &entry));
+  const bool success = GetLastError() == ERROR_NO_MORE_FILES;
+  FindClose(dir);
+  return success;
+#else
   DIR* dir = opendir(path.c_str());
   if (!dir) {
     return false;
@@ -135,6 +165,7 @@ bool ListDirectory(const string& path, vector<DirEntry>* entries) {
     }
     entries->push_back(DirEntry(entry->d_name, kind));
   }
+#endif
 }
 
 // Returns true if s ends with suffix.
