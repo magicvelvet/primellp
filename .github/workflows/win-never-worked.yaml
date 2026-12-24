@@ -1,4 +1,4 @@
-name: win-never-worked
+name: Pack for Windows (Static Deps DLL)
 
 on:
   workflow_dispatch:
@@ -80,6 +80,7 @@ jobs:
                   arch = "x86"
                   cmake_arch = "Win32"
                   vcpkg_triplet = "x86-windows-static"
+                  vcvars_arch = "x64_x86"
                   toolset = ""
                   skip_ctest = "false"
                 }
@@ -89,6 +90,7 @@ jobs:
                   arch = "x64"
                   cmake_arch = "x64"
                   vcpkg_triplet = "x64-windows-static"
+                  vcvars_arch = "x64"
                   toolset = ""
                   skip_ctest = "false"
                 }
@@ -98,6 +100,7 @@ jobs:
                   arch = "ARM64"
                   cmake_arch = "ARM64"
                   vcpkg_triplet = "arm64-windows-static"
+                  vcvars_arch = "x64_arm64"
                   toolset = ""
                   skip_ctest = "true"
                 }
@@ -148,7 +151,7 @@ jobs:
 
           $arch = $env:TARGET_ARCH
           $cmakeArch = $env:CMAKE_ARCH
-          $cfg = "Release"   # only Release is built, see note 10
+          $cfg = "Release"   # only Release is built
           $cfgs = @($env:CONFIGURATIONS.Split(";", [System.StringSplitOptions]::RemoveEmptyEntries) | ForEach-Object { $_.Trim() } | Where-Object { $_ })
           if (($cfgs | Where-Object { $_ -ne "Release" }).Count -gt 0) {
             Write-Warning "Only Release is built by this workflow; other configurations are ignored."
@@ -158,11 +161,27 @@ jobs:
           if ($env:WIN7_TARGET -eq "true") { $commonDefs = "$commonDefs /D_WIN32_WINNT=0x0601 /DWINVER=0x0601" }
 
           $vsInstallPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.Component.MSBuild -property installationPath | Select-Object -First 1
+          if (-not $vsInstallPath) { throw "Visual Studio installation not found" }
           $msbuildExe = Join-Path $vsInstallPath "MSBuild\Current\Bin\amd64\msbuild.exe"
           $vcTools = Get-ChildItem -Path (Join-Path $vsInstallPath "VC\Tools\MSVC") -Directory | Sort-Object Name -Descending | Select-Object -First 1
+          if (-not $vcTools) { throw "MSVC toolset not found" }
           $libExe = Join-Path $vcTools.FullName "bin\Hostx64\x64\lib.exe"
           Write-Host "Using MSBuild: $msbuildExe"
           Write-Host "Using lib.exe: $libExe"
+
+          function Get-FileAtomically {
+            param([string]$Uri, [string]$OutFile)
+            if (Test-Path $OutFile) { return }
+            $tmpFile = "$OutFile.tmp"
+            if (Test-Path $tmpFile) { Remove-Item $tmpFile -Force }
+            try {
+              Invoke-WebRequest -Uri $Uri -OutFile $tmpFile
+              Move-Item -Path $tmpFile -Destination $OutFile -Force
+            } catch {
+              if (Test-Path $tmpFile) { Remove-Item $tmpFile -Force -ErrorAction SilentlyContinue }
+              throw
+            }
+          }
 
           function Remove-ResMembersFromLib {
             param([string]$LibPath, [string]$LibTool)
@@ -180,10 +199,17 @@ jobs:
           # tar.exe reads zip files; Expand-Archive failed on the build host.
           function Expand-ZipWithTar {
             param([string]$Archive, [string]$Dest)
-            if (-not (Test-Path $Dest)) {
-              New-Item -ItemType Directory -Path $Dest -Force | Out-Null
-              tar.exe -xf $Archive -C $Dest
+            if (Test-Path $Dest) { return }
+            $tmpDest = "$Dest.tmp"
+            if (Test-Path $tmpDest) { Remove-Item $tmpDest -Recurse -Force }
+            New-Item -ItemType Directory -Path $tmpDest -Force | Out-Null
+            try {
+              tar.exe -xf $Archive -C $tmpDest
               if ($LASTEXITCODE -ne 0) { throw "tar failed for $Archive" }
+              Move-Item -Path $tmpDest -Destination $Dest
+            } catch {
+              if (Test-Path $tmpDest) { Remove-Item $tmpDest -Recurse -Force -ErrorAction SilentlyContinue }
+              throw
             }
           }
 
@@ -194,20 +220,18 @@ jobs:
           New-Item -ItemType Directory -Path $srcRoot, $depsPrefix, $depsLibDir, $depsIncDir, (Join-Path $depsPrefix "bin") -Force | Out-Null
 
           $direntHeader = Join-Path $srcRoot "dirent.h"
-          if (-not (Test-Path $direntHeader)) {
-            Invoke-WebRequest -Uri "https://raw.githubusercontent.com/tronkko/dirent/master/include/dirent.h" -OutFile $direntHeader
-          }
+          Get-FileAtomically -Uri "https://raw.githubusercontent.com/tronkko/dirent/master/include/dirent.h" -OutFile $direntHeader
           Copy-Item -Path $direntHeader -Destination (Join-Path $depsIncDir "dirent.h") -Force
 
           # ---- Sources at the requested versions ----
           $icuZip = Join-Path $srcRoot "icu-$($env:ICU_TAG).zip"
-          if (-not (Test-Path $icuZip)) { Invoke-WebRequest -Uri "https://github.com/unicode-org/icu/archive/refs/tags/$($env:ICU_TAG).zip" -OutFile $icuZip }
+          Get-FileAtomically -Uri "https://github.com/unicode-org/icu/archive/refs/tags/$($env:ICU_TAG).zip" -OutFile $icuZip
           $icuExtract = Join-Path $srcRoot "icu-src"
           Expand-ZipWithTar -Archive $icuZip -Dest $icuExtract
           $icu4cPristine = Join-Path (Get-ChildItem -Path $icuExtract -Directory | Select-Object -First 1).FullName "icu4c"
 
           $abslZip = Join-Path $srcRoot "abseil-$($env:ABSEIL_VERSION).zip"
-          if (-not (Test-Path $abslZip)) { Invoke-WebRequest -Uri "https://github.com/abseil/abseil-cpp/archive/refs/tags/$($env:ABSEIL_VERSION).zip" -OutFile $abslZip }
+          Get-FileAtomically -Uri "https://github.com/abseil/abseil-cpp/archive/refs/tags/$($env:ABSEIL_VERSION).zip" -OutFile $abslZip
           $abslExtract = Join-Path $srcRoot "absl-src"
           Expand-ZipWithTar -Archive $abslZip -Dest $abslExtract
           $abslSource = (Get-ChildItem -Path $abslExtract -Directory | Select-Object -First 1).FullName
@@ -216,19 +240,18 @@ jobs:
           # so the GitHub tag source archive (contains the CMake project) is used.
           $pbTag = "v$($env:PROTOBUF_VERSION)"
           $pbZip = Join-Path $srcRoot "protobuf-$($env:PROTOBUF_VERSION).zip"
-          if (-not (Test-Path $pbZip)) { Invoke-WebRequest -Uri "https://github.com/protocolbuffers/protobuf/archive/refs/tags/$pbTag.zip" -OutFile $pbZip }
+          Get-FileAtomically -Uri "https://github.com/protocolbuffers/protobuf/archive/refs/tags/$pbTag.zip" -OutFile $pbZip
           $pbExtract = Join-Path $srcRoot "pb-src"
           Expand-ZipWithTar -Archive $pbZip -Dest $pbExtract
           $pbSource = (Get-ChildItem -Path $pbExtract -Directory | Select-Object -First 1).FullName
 
           $gtestZip = Join-Path $srcRoot "googletest-$($env:GOOGLETEST_TAG).zip"
-          if (-not (Test-Path $gtestZip)) { Invoke-WebRequest -Uri "https://github.com/google/googletest/archive/refs/tags/$($env:GOOGLETEST_TAG).zip" -OutFile $gtestZip }
+          Get-FileAtomically -Uri "https://github.com/google/googletest/archive/refs/tags/$($env:GOOGLETEST_TAG).zip" -OutFile $gtestZip
           $gtestExtract = Join-Path $srcRoot "gtest-src"
           Expand-ZipWithTar -Archive $gtestZip -Dest $gtestExtract
           $gtestSource = (Get-ChildItem -Path $gtestExtract -Directory | Select-Object -First 1).FullName
 
           # ---- ICU step 1: standard (unpatched) MSVC build, used ONLY to produce the ICU data object ----
-          # The data is produced by pkgdata as source\data\out\tmp\icudt74l_dat.obj (symbol icudt74_dat).
           # The whole allinone solution is needed because the data build needs the ICU tools.
           $icuStd = Join-Path $srcRoot "icu-std-$arch"
           if (Test-Path $icuStd) { Remove-Item $icuStd -Recurse -Force }
@@ -267,7 +290,7 @@ jobs:
           & $msbuildExe (Join-Path $icuCfgDir "source\allinone\allinone.sln") "-t:common;i18n;stubdata" "/p:Configuration=Release" "/p:Platform=$cmakeArch" "/p:RuntimeLibrary=MultiThreadedDLL" "/p:BuildProjectReferences=false" "/p:AdditionalOptions=$commonDefs /utf-8" "/m:2" "/v:normal"
           if ($LASTEXITCODE -ne 0) { throw "static ICU build failed" }
           Copy-Item -Path (Join-Path $icuCfgDir "include\*") -Destination $depsIncDir -Recurse -Force
-          # stubdata.lib is NOT copied: it defines icudt74_dat too and would clash with icudt.lib.
+          # stubdata.lib is NOT copied: it defines icudt*_dat too and would clash with icudt.lib.
           foreach ($n in @("common.lib", "i18n.lib")) {
             $f = Get-ChildItem -Path $icuCfgDir -Filter $n -Recurse | Select-Object -First 1
             if (-not $f) { throw "static ICU library $n was not built" }
@@ -310,6 +333,7 @@ jobs:
         env:
           TARGET_ARCH: ${{ matrix.arch }}
           CMAKE_ARCH: ${{ matrix.cmake_arch }}
+          VCVARS_ARCH: ${{ matrix.vcvars_arch }}
           WIN7_TARGET: ${{ inputs.win7_target }}
           SKIP_CTEST: ${{ matrix.skip_ctest }}
           CONFIGURATIONS: ${{ inputs.configurations }}
@@ -318,6 +342,7 @@ jobs:
 
           $arch = $env:TARGET_ARCH
           $cmakeArch = $env:CMAKE_ARCH
+          $vcvarsArch = $env:VCVARS_ARCH
           $cfg = "Release"
           $ws = $env:GITHUB_WORKSPACE
           $srcDir = Join-Path $ws "external\libphonenumber\cpp"
@@ -435,10 +460,15 @@ jobs:
           }
 
           # Consumer check: compile a tiny program against the installed headers and DLL.
-          $vcvars = Join-Path $vsInstallPath "VC\Auxiliary\Build\vcvars64.bat"
-          $envCmd = Join-Path $env:RUNNER_TEMP "vcvars-env.cmd"
-          Set-Content -Path $envCmd -Value @("@echo off", ('call "' + $vcvars + '" >nul'), "set") -Encoding ascii
+          $vcvarsall = Join-Path $vsInstallPath "VC\Auxiliary\Build\vcvarsall.bat"
+          $envCmd = Join-Path $env:RUNNER_TEMP "vcvars-$arch-env.cmd"
+          Set-Content -Path $envCmd -Value @("@echo off", ('call "' + $vcvarsall + '" ' + $vcvarsArch + ' >nul'), "set") -Encoding ascii
           & cmd.exe /c $envCmd | ForEach-Object { if ($_ -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($matches[1], $matches[2]) } }
+
+          $installedLibDir = Join-Path $installDir "lib"
+          $importLib = Get-ChildItem -Path $installedLibDir -Filter "*phonenumber*.lib" | Select-Object -First 1
+          if (-not $importLib) { throw "Installed phonenumber import library not found in $installedLibDir" }
+          Write-Host "Using import library: $($importLib.FullName)"
 
           $consumerDir = Join-Path $env:RUNNER_TEMP "consumer-$arch"
           New-Item -ItemType Directory -Path $consumerDir -Force | Out-Null
@@ -460,10 +490,9 @@ jobs:
           }
           '@
           Set-Content -Path (Join-Path $consumerDir "main.cpp") -Value $consumerSrc -Encoding ascii
-          $depLibs = @(Get-ChildItem -Path $libDir -Filter "*.lib" | Where-Object { $_.Name -notlike "gtest*" -and $_.Name -notlike "gmock*" -and $_.Name -notlike "libprotoc*" -and $_.Name -notlike "libprotobuf-lite*" } | ForEach-Object { $_.FullName })
           Push-Location $consumerDir
           try {
-            & cl.exe /nologo /EHsc /MD /std:c++17 /utf-8 /DWIN32 /DNOMINMAX /DU_STATIC_IMPLEMENTATION /DI18N_PHONENUMBERS_USE_STDMUTEX "/I$(Join-Path $installDir 'include')" "/I$incDir" main.cpp /link "/LIBPATH:$(Join-Path $installDir 'lib')" phonenumber.lib $depLibs advapi32.lib /OUT:consumer.exe
+            & cl.exe /nologo /EHsc /MD /std:c++17 /utf-8 /DWIN32 /DNOMINMAX /DU_STATIC_IMPLEMENTATION /DI18N_PHONENUMBERS_USE_STDMUTEX "/I$(Join-Path $installDir 'include')" "/I$incDir" main.cpp /link "/LIBPATH:$installedLibDir" $importLib.Name advapi32.lib /OUT:consumer.exe
             if ($LASTEXITCODE -ne 0) { throw "consumer compile/link failed" }
             $env:PATH = "$(Join-Path $installDir 'bin');$env:PATH"
             & .\consumer.exe
