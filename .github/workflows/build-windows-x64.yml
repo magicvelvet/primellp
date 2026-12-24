@@ -1,0 +1,146 @@
+name: Build libphonenumber Windows x64 (static dependencies)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout libphonenumber
+        uses: actions/checkout@v4
+        with:
+          ref: v9.0.46
+
+      - name: Install pinned static dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $vcpkgRoot = Join-Path $env:RUNNER_TEMP "vcpkg"
+          git clone --quiet --depth 1 --branch 2024.01.12 https://github.com/microsoft/vcpkg.git $vcpkgRoot
+          & (Join-Path $vcpkgRoot "bootstrap-vcpkg.bat") -disableMetrics
+          if ($LASTEXITCODE -ne 0) {
+            throw "vcpkg bootstrap failed with exit code $LASTEXITCODE."
+          }
+
+          $vcpkg = Join-Path $vcpkgRoot "vcpkg.exe"
+          & $vcpkg install `
+            "abseil:x64-windows-static" `
+            "icu:x64-windows-static" `
+            "protobuf:x64-windows-static" `
+            --host-triplet x64-windows `
+            --disable-metrics
+          if ($LASTEXITCODE -ne 0) {
+            throw "Installing static dependencies failed with exit code $LASTEXITCODE."
+          }
+
+          $protocCandidates = @(
+            (Join-Path $vcpkgRoot "installed/x64-windows-static/tools/protobuf/protoc.exe"),
+            (Join-Path $vcpkgRoot "installed/x64-windows/tools/protobuf/protoc.exe")
+          )
+          $protoc = $protocCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (-not $protoc) {
+            throw "The host protoc executable was not installed in either vcpkg triplet."
+          }
+          "VCPKG_ROOT=$vcpkgRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "PROTOC_BIN=$protoc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Configure, build, and install
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $installDir = Join-Path $env:GITHUB_WORKSPACE "install/windows-x64"
+          $icuLibDir = Join-Path $env:VCPKG_ROOT "installed/x64-windows-static/lib"
+          $icuUcLib = Join-Path $icuLibDir "icuuc.lib"
+          $icuI18nLib = Join-Path $icuLibDir "icuin.lib"
+          $icuDataLib = Join-Path $icuLibDir "icudt.lib"
+          foreach ($library in @($icuUcLib, $icuI18nLib, $icuDataLib)) {
+            if (-not (Test-Path -LiteralPath $library)) {
+              throw "Expected static ICU library is missing: $library"
+            }
+          }
+
+          cmake -S cpp -B build/windows-x64 -G "Visual Studio 17 2022" -A x64 `
+            "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows-static `
+            -DVCPKG_HOST_TRIPLET=x64-windows `
+            "-DCMAKE_INSTALL_PREFIX=$installDir" `
+            "-DPROTOC_BIN=$env:PROTOC_BIN" `
+            "-DICU_UC_LIB=$icuUcLib;$icuDataLib" `
+            "-DICU_I18N_LIB=$icuI18nLib" `
+            -DCMAKE_CXX_STANDARD=17 `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
+            -DWINDOWS_EXPORT_ALL_SYMBOLS=ON `
+            -DBUILD_SHARED_LIBS=ON `
+            -DBUILD_STATIC_LIB=OFF `
+            -DBUILD_GEOCODER=ON `
+            -DBUILD_TESTING=OFF `
+            -DREGENERATE_METADATA=OFF `
+            -DUSE_BOOST=OFF `
+            -DUSE_STDMUTEX=ON
+          if ($LASTEXITCODE -ne 0) {
+            throw "CMake configure failed with exit code $LASTEXITCODE."
+          }
+
+          cmake --build build/windows-x64 --config Release --target install --parallel
+          if ($LASTEXITCODE -ne 0) {
+            throw "CMake build/install failed with exit code $LASTEXITCODE."
+          }
+
+          $dependenciesInclude = Join-Path $env:VCPKG_ROOT "installed/x64-windows-static/include"
+          Copy-Item -Path (Join-Path $dependenciesInclude "*") -Destination (Join-Path $installDir "include") -Recurse -Force
+
+          $requiredFiles = @(
+            (Join-Path $installDir "bin/libphonenumber.dll"),
+            (Join-Path $installDir "bin/libgeocoding.dll"),
+            (Join-Path $installDir "lib/phonenumber.lib"),
+            (Join-Path $installDir "lib/geocoding.lib"),
+            (Join-Path $installDir "lib/cmake/libphonenumber/libphonenumber-config.cmake"),
+            (Join-Path $installDir "lib/cmake/libphonenumber/libphonenumber-targets.cmake"),
+            (Join-Path $installDir "include/phonenumbers/geocoding/phonenumber_offline_geocoder.h"),
+            (Join-Path $installDir "include/google/protobuf/message.h"),
+            (Join-Path $installDir "include/absl/container/node_hash_set.h"),
+            (Join-Path $installDir "include/unicode/unistr.h")
+          )
+          foreach ($file in $requiredFiles) {
+            if (-not (Test-Path -LiteralPath $file)) {
+              throw "Expected installed file is missing: $file"
+            }
+          }
+
+      - name: Verify static dependency linkage
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vsWhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio/Installer/vswhere.exe"
+          $dumpbin = & $vsWhere -latest -products "*" -find "VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+          if (-not $dumpbin) {
+            throw "Could not locate Visual Studio dumpbin.exe."
+          }
+          foreach ($dll in @(
+            "install/windows-x64/bin/libphonenumber.dll",
+            "install/windows-x64/bin/libgeocoding.dll"
+          )) {
+            $imports = & $dumpbin /DEPENDENTS $dll 2>&1 | Out-String
+            Write-Host $imports
+            if ($imports -match "(?i)(icu|protobuf|absl|msvcp|vcruntime|ucrtbase|api-ms-win-crt)") {
+              throw "$dll still imports a dynamically linked dependency."
+            }
+            if ($dll -like "*libgeocoding.dll" -and $imports -notmatch "(?i)libphonenumber\.dll") {
+              throw "libgeocoding.dll does not import libphonenumber.dll."
+            }
+          }
+
+      - name: Upload install tree
+        uses: actions/upload-artifact@v4
+        with:
+          name: libphonenumber-v9.0.46-windows-x64-static-deps
+          path: install/windows-x64/
+          if-no-files-found: error
+          compression-level: 9
+          retention-days: 30

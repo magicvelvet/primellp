@@ -477,7 +477,7 @@ endif ()
 if (BUILD_SHARED_LIBS)
   # Build a shared library (with -fPIC).
   add_library (phonenumber-shared SHARED ${SOURCES})
-  target_link_libraries (phonenumber-shared ${LIBRARY_DEPS})
+  target_link_libraries (phonenumber-shared PRIVATE ${LIBRARY_DEPS})
   target_include_directories(phonenumber-shared PUBLIC $<INSTALL_INTERFACE:include>)
 
   set_target_properties (phonenumber-shared
@@ -493,7 +493,9 @@ if (BUILD_SHARED_LIBS)
 
   if (BUILD_GEOCODER)
     add_library (geocoding-shared SHARED ${GEOCODING_SOURCES})
-    target_link_libraries (geocoding-shared ${LIBRARY_DEPS})
+    target_link_libraries (geocoding-shared
+      PUBLIC phonenumber-shared
+      PRIVATE ${LIBRARY_DEPS})
     target_include_directories(geocoding-shared PUBLIC $<INSTALL_INTERFACE:include>)
     add_dependencies (geocoding-shared generate_geocoding_data)
     add_dependencies (phonenumber-shared generate_geocoding_data)
