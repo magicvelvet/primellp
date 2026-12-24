@@ -550,37 +550,37 @@ jobs:
           New-Item -ItemType Directory -Path $consumerDir -Force | Out-Null
           if ($buildGeocoder -eq "ON") {
             $consumerSrc = @'
-            #include <iostream>
-            #include <phonenumbers/phonenumberutil.h>
-            #include <phonenumbers/geocoding/phonenumber_offline_geocoder.h>
-            using namespace i18n::phonenumbers;
-            int main() {
-              PhoneNumberUtil* util = PhoneNumberUtil::GetInstance();
-              PhoneNumber number;
-              if (util->Parse("+16502530000", "US", &number) != PhoneNumberUtil::NO_PARSING_ERROR) return 1;
-              std::string e164;
-              util->Format(number, PhoneNumberUtil::E164, &e164);
-              PhoneNumberOfflineGeocoder geocoder;
-              std::string desc = geocoder.GetDescriptionForNumber(number, "en");
-              std::cout << "e164=" << e164 << " geo=" << desc << std::endl;
-              return (util->IsValidNumber(number) && e164 == "+16502530000" && !desc.empty()) ? 0 : 2;
-            }
-            '@
+#include <iostream>
+#include <phonenumbers/phonenumberutil.h>
+#include <phonenumbers/geocoding/phonenumber_offline_geocoder.h>
+using namespace i18n::phonenumbers;
+int main() {
+  PhoneNumberUtil* util = PhoneNumberUtil::GetInstance();
+  PhoneNumber number;
+  if (util->Parse("+16502530000", "US", &number) != PhoneNumberUtil::NO_PARSING_ERROR) return 1;
+  std::string e164;
+  util->Format(number, PhoneNumberUtil::E164, &e164);
+  PhoneNumberOfflineGeocoder geocoder;
+  std::string desc = geocoder.GetDescriptionForNumber(number, "en");
+  std::cout << "e164=" << e164 << " geo=" << desc << std::endl;
+  return (util->IsValidNumber(number) && e164 == "+16502530000" && !desc.empty()) ? 0 : 2;
+}
+'@
           } else {
             $consumerSrc = @'
-            #include <iostream>
-            #include <phonenumbers/phonenumberutil.h>
-            using namespace i18n::phonenumbers;
-            int main() {
-              PhoneNumberUtil* util = PhoneNumberUtil::GetInstance();
-              PhoneNumber number;
-              if (util->Parse("+16502530000", "US", &number) != PhoneNumberUtil::NO_PARSING_ERROR) return 1;
-              std::string e164;
-              util->Format(number, PhoneNumberUtil::E164, &e164);
-              std::cout << "e164=" << e164 << std::endl;
-              return (util->IsValidNumber(number) && e164 == "+16502530000") ? 0 : 2;
-            }
-            '@
+#include <iostream>
+#include <phonenumbers/phonenumberutil.h>
+using namespace i18n::phonenumbers;
+int main() {
+  PhoneNumberUtil* util = PhoneNumberUtil::GetInstance();
+  PhoneNumber number;
+  if (util->Parse("+16502530000", "US", &number) != PhoneNumberUtil::NO_PARSING_ERROR) return 1;
+  std::string e164;
+  util->Format(number, PhoneNumberUtil::E164, &e164);
+  std::cout << "e164=" << e164 << std::endl;
+  return (util->IsValidNumber(number) && e164 == "+16502530000") ? 0 : 2;
+}
+'@
           }
           Set-Content -Path (Join-Path $consumerDir "main.cpp") -Value $consumerSrc -Encoding ascii
           Push-Location $consumerDir
