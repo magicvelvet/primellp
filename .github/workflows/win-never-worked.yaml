@@ -585,7 +585,7 @@ int main() {
           Set-Content -Path (Join-Path $consumerDir "main.cpp") -Value $consumerSrc -Encoding ascii
           Push-Location $consumerDir
           try {
-            & cl.exe /nologo /EHsc /MD /std:c++17 /utf-8 @consumerDefs "/I$(Join-Path $installDir 'include')" "/I$incDir" main.cpp /link "/LIBPATH:$installedLibDir" $importLib.Name $depLibs advapi32.lib /OUT:consumer.exe
+            & cl.exe /nologo /EHsc /MD /std:c++17 /utf-8 $consumerDefs "/I$(Join-Path $installDir 'include')" "/I$incDir" main.cpp /link "/LIBPATH:$installedLibDir" $importLib.Name $depLibs advapi32.lib /OUT:consumer.exe
             if ($LASTEXITCODE -ne 0) { throw "consumer compile/link failed" }
             $env:PATH = "$(Join-Path $installDir 'bin');$env:PATH"
             & .\consumer.exe
