@@ -206,7 +206,6 @@ jobs:
           fi
           PB_BARE_VER="${PB_TAG#v}"
 
-          PB_BUILD_DIR=""
           if [ ! -f "$DEPS_PREFIX/lib/libprotobuf.a" ] && [ ! -f "$DEPS_PREFIX/lib64/libprotobuf.a" ]; then
             rm -rf "$DEPS_SRC/protobuf"*
             PB_URLS=(
@@ -236,9 +235,8 @@ jobs:
             if [ ! -f "$PB_CMAKE_SRC/CMakeLists.txt" ] && [ -f "$PB_DIR/cmake/CMakeLists.txt" ]; then
               PB_CMAKE_SRC="$PB_DIR/cmake"
             fi
-            PB_BUILD_DIR="$PB_DIR/build-lpn"
 
-            cmake -S "$PB_CMAKE_SRC" -B "$PB_BUILD_DIR" -G "$GENERATOR" \
+            cmake -S "$PB_CMAKE_SRC" -B "$PB_DIR/build-lpn" -G "$GENERATOR" \
               -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_INSTALL_PREFIX="$DEPS_PREFIX" \
               -DCMAKE_INSTALL_LIBDIR=lib \
@@ -249,23 +247,19 @@ jobs:
               -Dprotobuf_BUILD_PROTOC_BINARIES=ON \
               -Dprotobuf_ABSL_PROVIDER=module \
               -Dabsl_ENABLE_INSTALL=ON
-            cmake --build "$PB_BUILD_DIR" --target install -j "$JOBS"
-          else
-            PB_BUILD_DIR="$(find "$DEPS_SRC" -maxdepth 2 -type d -name "build-lpn" -path "*protobuf*" | head -n 1 || true)"
+            cmake --build "$PB_DIR/build-lpn" --target install -j "$JOBS"
           fi
 
           # 3. Manually build static abseil-cpp with -fPIC so find_package(absl) finds static libs
           ABSEIL_VER="${ABSEIL_VER:-20220623.1}"
-          ABSL_BUILD_DIR=""
           if [ ! -f "$DEPS_PREFIX/lib/cmake/absl/abslConfig.cmake" ] && [ ! -f "$DEPS_PREFIX/lib64/cmake/absl/abslConfig.cmake" ]; then
             rm -rf "$DEPS_SRC/abseil-cpp"*
             echo "Downloading abseil-cpp ${ABSEIL_VER}..."
             curl -fsSL "https://github.com/abseil/abseil-cpp/archive/refs/tags/${ABSEIL_VER}.tar.gz" -o "$DEPS_SRC/abseil-cpp.tar.gz"
             tar -xzf "$DEPS_SRC/abseil-cpp.tar.gz" -C "$DEPS_SRC"
             ABSL_DIR_SRC="$(find "$DEPS_SRC" -maxdepth 1 -type d -name "abseil-cpp-*" | head -n 1)"
-            ABSL_BUILD_DIR="$ABSL_DIR_SRC/build-lpn"
 
-            cmake -S "$ABSL_DIR_SRC" -B "$ABSL_BUILD_DIR" -G "$GENERATOR" \
+            cmake -S "$ABSL_DIR_SRC" -B "$ABSL_DIR_SRC/build-lpn" -G "$GENERATOR" \
               -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_INSTALL_PREFIX="$DEPS_PREFIX" \
               -DCMAKE_INSTALL_LIBDIR=lib \
@@ -274,9 +268,7 @@ jobs:
               -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
               -DBUILD_SHARED_LIBS=OFF \
               -DABSL_BUILD_TESTING=OFF
-            cmake --build "$ABSL_BUILD_DIR" --target install -j "$JOBS"
-          else
-            ABSL_BUILD_DIR="$(find "$DEPS_SRC" -maxdepth 2 -type d -name "build-lpn" -path "*abseil-cpp*" | head -n 1 || true)"
+            cmake --build "$ABSL_DIR_SRC/build-lpn" --target install -j "$JOBS"
           fi
 
           ICU_INC="$DEPS_PREFIX/include"
@@ -360,18 +352,28 @@ jobs:
 
             cmake --build "$build_dir" --target install -j "$JOBS"
 
-            # Install Abseil headers and CMake package files into $install_dir via CMake
-            if [ -n "$ABSL_BUILD_DIR" ] && [ -d "$ABSL_BUILD_DIR" ]; then
-              cmake --install "$ABSL_BUILD_DIR" --prefix "$install_dir"
-              echo "=== Installed Abseil headers and CMake files into $install_dir ==="
+            # Bundle Protobuf and Abseil headers into $install_dir/include
+            mkdir -p "$install_dir/include"
+            if [ -d "$DEPS_PREFIX/include/google" ]; then
+              rm -rf "$install_dir/include/google"
+              cp -RL "$DEPS_PREFIX/include/google" "$install_dir/include/google"
             fi
+            if [ -d "$DEPS_PREFIX/include/absl" ]; then
+              rm -rf "$install_dir/include/absl"
+              cp -RL "$DEPS_PREFIX/include/absl" "$install_dir/include/absl"
+            fi
+            test -f "$install_dir/include/google/protobuf/io/coded_stream.h" && echo "OK: coded_stream.h present"
 
-            # Install Protobuf headers and CMake package files into $install_dir via CMake
-            if [ -n "$PB_BUILD_DIR" ] && [ -d "$PB_BUILD_DIR" ]; then
-              cmake --install "$PB_BUILD_DIR" --prefix "$install_dir" --component Devel 2>/dev/null || \
-                cmake --install "$PB_BUILD_DIR" --prefix "$install_dir"
-              echo "=== Installed Protobuf headers and CMake files into $install_dir ==="
-            fi
+            # Bundle Abseil CMake package files if present
+            for absl_cmake_src in "$DEPS_PREFIX/lib64/cmake/absl" "$DEPS_PREFIX/lib/cmake/absl"; do
+              if [ -d "$absl_cmake_src" ]; then
+                parent_rel="${absl_cmake_src#$DEPS_PREFIX/}"
+                parent_rel="${parent_rel%/cmake/absl}"
+                mkdir -p "$install_dir/$parent_rel/cmake"
+                rm -rf "$install_dir/$parent_rel/cmake/absl"
+                cp -RL "$absl_cmake_src" "$install_dir/$parent_rel/cmake/absl"
+              fi
+            done
 
             # Ensure generate_geocoding_data is included in install_dir if not installed by default
             if [ -f "$build_dir/tools/generate_geocoding_data" ] && [ ! -f "$install_dir/bin/generate_geocoding_data" ]; then
