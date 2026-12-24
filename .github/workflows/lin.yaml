@@ -361,6 +361,19 @@ jobs:
               find "$install_dir/include/absl" -name "*.h" | head -n 10 || true
             fi
 
+            # Bundle Abseil CMake package files (abslConfig.cmake, abslTargets.cmake, etc.)
+            for absl_cmake_src in "$DEPS_PREFIX/lib64/cmake/absl" "$DEPS_PREFIX/lib/cmake/absl"; do
+              if [ -d "$absl_cmake_src" ]; then
+                parent_rel="${absl_cmake_src#$DEPS_PREFIX/}"
+                parent_rel="${parent_rel%/cmake/absl}"
+                mkdir -p "$install_dir/$parent_rel/cmake"
+                rm -rf "$install_dir/$parent_rel/cmake/absl"
+                cp -RL "$absl_cmake_src" "$install_dir/$parent_rel/cmake/absl"
+                echo "=== Bundled Abseil CMake files into $install_dir/$parent_rel/cmake/absl ==="
+                ls -la "$install_dir/$parent_rel/cmake/absl" || true
+              fi
+            done
+
             # Ensure generate_geocoding_data is included in install_dir if not installed by default
             if [ -f "$build_dir/tools/generate_geocoding_data" ] && [ ! -f "$install_dir/bin/generate_geocoding_data" ]; then
               mkdir -p "$install_dir/bin"
