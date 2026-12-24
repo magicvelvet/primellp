@@ -37,6 +37,8 @@ using std::string;
 
 namespace {
 
+const char kNonGeographicalRegionCode[] = "001";
+
 // Returns true if s1 comes strictly before s2 in lexicographic order.
 bool IsLowerThan(const char* s1, const char* s2) {
   return strcmp(s1, s2) < 0;
@@ -126,8 +128,7 @@ string PhoneNumberOfflineGeocoder::GetCountryNameForNumber(
 string PhoneNumberOfflineGeocoder::GetRegionDisplayName(
     const string* region_code, const Locale& language) const {
   if (region_code == NULL || region_code->compare("ZZ") == 0 ||
-      region_code->compare(
-         PhoneNumberUtil::kRegionCodeForNonGeoEntity) == 0) {
+      region_code->compare(kNonGeographicalRegionCode) == 0) {
     return "";
   }
   UnicodeString udisplay_country;
