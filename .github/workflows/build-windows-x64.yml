@@ -21,10 +21,29 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           $vcpkgRoot = Join-Path $env:RUNNER_TEMP "vcpkg"
-          git clone --quiet --depth 1 --branch 2024.01.12 https://github.com/microsoft/vcpkg.git $vcpkgRoot
+          git clone --quiet --depth 1 --branch 2025.10.17 https://github.com/microsoft/vcpkg.git $vcpkgRoot
           & (Join-Path $vcpkgRoot "bootstrap-vcpkg.bat") -disableMetrics
           if ($LASTEXITCODE -ne 0) {
             throw "vcpkg bootstrap failed with exit code $LASTEXITCODE."
+          }
+
+          # This build uses CMake package configs and direct library paths, not pkg-config.
+          # Skip pkg-config fixups to avoid downloading their obsolete MSYS2 pkgconf archive.
+          $overlayRoot = Join-Path $env:RUNNER_TEMP "vcpkg-overlay-ports"
+          foreach ($port in @("abseil", "icu", "protobuf")) {
+            $source = Join-Path $vcpkgRoot "ports/$port"
+            $destination = Join-Path $overlayRoot $port
+            New-Item -ItemType Directory -Path $destination -Force | Out-Null
+            Copy-Item -Path (Join-Path $source "*") -Destination $destination -Recurse -Force
+
+            $portfile = Join-Path $destination "portfile.cmake"
+            $contents = [System.IO.File]::ReadAllText($portfile)
+            $fixupPattern = "(?m)^[ \t]*vcpkg_fixup_pkgconfig\(\)[ \t]*\r?\n"
+            if (-not [regex]::IsMatch($contents, $fixupPattern)) {
+              throw "Could not locate pkg-config fixup in the $port vcpkg port."
+            }
+            $contents = [regex]::Replace($contents, $fixupPattern, "")
+            [System.IO.File]::WriteAllText($portfile, $contents, [System.Text.UTF8Encoding]::new($false))
           }
 
           $vcpkg = Join-Path $vcpkgRoot "vcpkg.exe"
@@ -33,6 +52,7 @@ jobs:
             "icu:x64-windows-static" `
             "protobuf:x64-windows-static" `
             --host-triplet x64-windows `
+            "--overlay-ports=$overlayRoot" `
             --disable-metrics
           if ($LASTEXITCODE -ne 0) {
             throw "Installing static dependencies failed with exit code $LASTEXITCODE."
