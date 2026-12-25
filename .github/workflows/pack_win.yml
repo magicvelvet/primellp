@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "Git branch, tag, or commit SHA to build"
+        description: "Git ref to build (e.g. refs/tags/v9.0.46, refs/heads/master, or a commit SHA)"
         required: false
-        default: "v9.0.46"
+        default: "refs/tags/v9.0.46"
         type: string
       targets:
         description: "Target architectures to build"
