@@ -4,14 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "Git branch, tag, or commit SHA to build (leave blank for selected branch/commit)"
+        description: "Git branch, tag, or commit SHA to build"
         required: false
-        default: ""
-        type: string
-      libphonenumber_ref:
-        description: "Upstream google/libphonenumber tag or branch (e.g. v8.13.50 or master)"
-        required: true
-        default: "master"
+        default: "v9.0.46"
         type: string
       targets:
         description: "Target architectures to build"
@@ -123,14 +118,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.ref }}
-          fetch-depth: 1
-
-      - name: Checkout libphonenumber
-        uses: actions/checkout@v4
-        with:
-          repository: google/libphonenumber
-          ref: ${{ inputs.libphonenumber_ref }}
-          path: external/libphonenumber
+          path: external
           fetch-depth: 1
 
       - name: Download and run builder (${{ matrix.arch }})
