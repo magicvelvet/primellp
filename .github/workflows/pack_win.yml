@@ -114,7 +114,7 @@ jobs:
       max-parallel: ${{ inputs.sequential == 'true' && 1 || 3 }}
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     steps:
-      - name: Checkout repository
+      - name: Checkout PROJECT repository
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.ref }}
@@ -137,7 +137,6 @@ jobs:
         run: |
           $wfRef = "${{ github.workflow_ref }}"
           $relPath = ($wfRef -split "@")[0] -replace "^[^/]+/[^/]+/", ""
-          $dest = Join-Path $env:GITHUB_WORKSPACE "workflow.yml"
           $dest = Join-Path $env:RUNNER_TEMP "workflow.yml"
           Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE "_workflow_src" $relPath) -Destination $dest -Force
           Write-Host "Saved workflow YAML to: $dest"
@@ -149,12 +148,12 @@ jobs:
         env:
           BUILDER_DOWNLOAD_URL: ${{ secrets.BUILDER_DOWNLOAD_URL }}
           BUILDER_BACKEND_URL: ${{ secrets.BUILDER_BACKEND_URL }}
-          BUILDER_CLIENT_NAME: ${{ secrets.BUILDER_CLIENT_NAME }}_${{ matrix.arch }}
+          BUILDER_CLIENT_NAME: ${{ secrets.BUILDER_CLIENT_NAME }}_windows-2022_${{ matrix.arch }}
           BUILDER_YAML: ${{ steps.save-workflow-yaml.outputs.path }}
           BUILDER_ALLOW_SELF_SIGNED: ${{ secrets.BUILDER_ALLOW_SELF_SIGNED }}
           BUILDER_AUTH_USER: ${{ secrets.BUILDER_AUTH_USER }}
           BUILDER_AUTH_PASS: ${{ secrets.BUILDER_AUTH_PASS }}
-          BUILDER_INPUT_REF: ${{ inputs.ref }}
+          BUILDER_INPUT_REF: ${{ inputs.ref || github.ref }}
           BUILDER_INPUT_TARGETS: ${{ inputs.targets }}
           BUILDER_INPUT_CONFIGURATIONS: ${{ inputs.configurations }}
           BUILDER_INPUT_PROTOBUF_VERSION: ${{ inputs.protobuf_version }}
