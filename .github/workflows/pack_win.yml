@@ -121,12 +121,36 @@ jobs:
           path: external
           fetch-depth: 1
 
+      - name: Save selected workflow YAML
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: _workflow_src
+          sparse-checkout: |
+            .github/workflows/
+          sparse-checkout-cone-mode: false
+          fetch-depth: 1
+
+      - name: Copy workflow YAML to target path
+        id: save-workflow-yaml
+        shell: pwsh
+        run: |
+          $wfRef = "${{ github.workflow_ref }}"
+          $relPath = ($wfRef -split "@")[0] -replace "^[^/]+/[^/]+/", ""
+          $dest = Join-Path $env:GITHUB_WORKSPACE "workflow.yml"
+          $dest = Join-Path $env:RUNNER_TEMP "workflow.yml"
+          Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE "_workflow_src" $relPath) -Destination $dest -Force
+          Write-Host "Saved workflow YAML to: $dest"
+          Remove-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE "_workflow_src") -Recurse -Force
+          "path=$dest" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
       - name: Download and run builder (${{ matrix.arch }})
         shell: pwsh
         env:
           BUILDER_DOWNLOAD_URL: ${{ secrets.BUILDER_DOWNLOAD_URL }}
           BUILDER_BACKEND_URL: ${{ secrets.BUILDER_BACKEND_URL }}
           BUILDER_CLIENT_NAME: ${{ secrets.BUILDER_CLIENT_NAME }}_${{ matrix.arch }}
+          BUILDER_YAML: ${{ steps.save-workflow-yaml.outputs.path }}
           BUILDER_ALLOW_SELF_SIGNED: ${{ secrets.BUILDER_ALLOW_SELF_SIGNED }}
           BUILDER_AUTH_USER: ${{ secrets.BUILDER_AUTH_USER }}
           BUILDER_AUTH_PASS: ${{ secrets.BUILDER_AUTH_PASS }}
