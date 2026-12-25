@@ -342,7 +342,6 @@ jobs:
           Copy-Item -Path (Join-Path $buildDir "$cfg\*.dll") -Destination (Join-Path $installDir "bin") -Force
 
           # Abseil and Protobuf CMake packages go into the same prefix (required for consumers)
-          & cmake --install (Join-Path $srcRoot_unused "x") 2>$null
           $abslBuild = Join-Path $tempRoot "lpn-src-$arch\build-absl-$arch-$cfg"
           $pbBuild = Join-Path $tempRoot "lpn-src-$arch\build-pb-$arch-$cfg"
           & cmake --install $abslBuild --config $cfg --prefix $installDir
