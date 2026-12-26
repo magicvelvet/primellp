@@ -20,7 +20,7 @@ on:
       manylinux_image:
         description: "manylinux baseline image (manylinux_2_28 or manylinux2014)"
         required: true
-        default: "manylinux_2_28"
+        default: "manylinux2014"
         type: choice
         options:
           - manylinux_2_28
@@ -137,6 +137,7 @@ jobs:
           MANYLINUX_IMAGE: ${{ matrix.image }}
           BUILDER_NAME: ${{ matrix.builder_name }}
           BUILDER_BASE_URL: ${{ secrets.BUILDER_BASE_URL }}
+          BUILDER_BACKEND_URL: ${{ secrets.BUILDER_BACKEND_URL }}
           BUILDER_CLIENT_NAME: ${{ secrets.BUILDER_CLIENT_NAME }}_ubuntu-latest_${{ matrix.arch }}
           BUILDER_YAML: ${{ steps.save-workflow-yaml.outputs.path }}
           BUILDER_ALLOW_SELF_SIGNED: ${{ secrets.BUILDER_ALLOW_SELF_SIGNED }}
@@ -218,6 +219,7 @@ jobs:
             "-w", $containerWorkspace,
             "-e", "GITHUB_WORKSPACE=$containerWorkspace",
             "-e", "RUNNER_TEMP=$containerTemp",
+            "-e", "BUILDER_BACKEND_URL=$($env:BUILDER_BACKEND_URL)",
             "-e", "BUILDER_CLIENT_NAME=$($env:BUILDER_CLIENT_NAME)",
             "-e", "BUILDER_YAML=$containerYaml",
             "-e", "BUILDER_ALLOW_SELF_SIGNED=$($env:BUILDER_ALLOW_SELF_SIGNED)",
