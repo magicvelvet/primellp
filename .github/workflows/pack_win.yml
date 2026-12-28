@@ -75,9 +75,9 @@ jobs:
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
       has_tag: ${{ steps.check-tag.outputs.has_tag }}
+      tag_variant: ${{ steps.check-tag.outputs.tag_variant }}
     steps:
-      - name: Checkout repository for exact tag check
-        if: github.event_name == 'push'
+      - name: Checkout repository for tag and variant lookup
         uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
@@ -87,23 +87,45 @@ jobs:
       - id: check-tag
         shell: pwsh
         run: |
-          if ("${{ github.event_name }}" -ne "push") {
-            "has_tag=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-            exit 0
-          }
+          $ErrorActionPreference = "Stop"
 
-          $tagsOnCommit = @(git tag --points-at "${{ github.sha }}")
+          $exactTags = @(git tag --points-at HEAD)
           if ($LASTEXITCODE -ne 0) {
             throw "Failed to inspect git tags on commit ${{ github.sha }}."
           }
 
-          if ($tagsOnCommit.Count -gt 0) {
-            Write-Host "Found exact tag(s) on ${{ github.sha }}: $($tagsOnCommit -join ', ')"
+          if ($exactTags.Count -gt 0) {
+            $chosenTag = $exactTags[0]
+            Write-Host "Found exact tag(s) on ${{ github.sha }}: $($exactTags -join ', '). Using '$chosenTag'."
             "has_tag=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          } else {
+            "tag_variant=$chosenTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            exit 0
+          }
+
+          if ("${{ github.event_name }}" -eq "push") {
             Write-Host "No git tag set directly on commit ${{ github.sha }}. Skipping build."
             "has_tag=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            "tag_variant=" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            exit 0
           }
+
+          $described = git describe --tags --long HEAD 2>$null
+          if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($described)) {
+            if ($described -match '^(.+)-([0-9]+)-g([0-9a-fA-F]+)$') {
+              $prevTag = $Matches[1]
+              $commitCount = $Matches[2]
+              $variant = "$prevTag[$commitCount]"
+            } else {
+              $variant = $described.Trim()
+            }
+          } else {
+            $shortSha = (git rev-parse --short HEAD).Trim()
+            $variant = "untagged-$shortSha"
+          }
+
+          Write-Host "No exact tag on ${{ github.sha }} during ${{ github.event_name }}. Computed tag variant: '$variant'."
+          "has_tag=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag_variant=$variant" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
       - id: set-matrix
         if: github.event_name != 'push' || steps.check-tag.outputs.has_tag == 'true'
@@ -211,6 +233,7 @@ jobs:
           BUILDER_INPUT_GOOGLETEST_TAG: ${{ inputs.googletest_tag }}
           BUILDER_INPUT_WIN7_TARGET: ${{ inputs.win7_target }}
           BUILDER_INPUT_SMART_MODE: ${{ inputs.smart_mode }}
+          BUILDER_INPUT_TAG_VARIANT: ${{ needs.prepare.outputs.tag_variant }}
           BUILDER_INPUT_MATRIX_ARCH: ${{ matrix.arch }}
           BUILDER_INPUT_MATRIX_CMAKE_ARCH: ${{ matrix.cmake_arch }}
           BUILDER_INPUT_MATRIX_VCPKG_TRIPLET: ${{ matrix.vcpkg_triplet }}
@@ -271,7 +294,7 @@ jobs:
             $builderArgs = @("--run-workflow-for-client", "--try-other-arch")
           }
 
-          Write-Host "Running builder for ${{ matrix.arch }} (smart_mode=${{ inputs.smart_mode }}) with args: $($builderArgs -join ' ')"
+          Write-Host "Running builder for ${{ matrix.arch }} (smart_mode=${{ inputs.smart_mode }}, tag_variant=$env:BUILDER_TAG_VARIANT) with args: $($builderArgs -join ' ')"
           & $builderExe @builderArgs
           if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE
