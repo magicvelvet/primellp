@@ -122,6 +122,7 @@ jobs:
                 @{
                   arch = "x86"
                   cmake_arch = "Win32"
+                  builder_arch = "x86"
                   vcpkg_triplet = "x86-windows-static"
                   toolset = ""
                   skip_ctest = "false"
@@ -131,6 +132,7 @@ jobs:
                 @{
                   arch = "x64"
                   cmake_arch = "x64"
+                  builder_arch = "x64"
                   vcpkg_triplet = "x64-windows-static"
                   toolset = ""
                   skip_ctest = "false"
@@ -140,6 +142,7 @@ jobs:
                 @{
                   arch = "ARM64"
                   cmake_arch = "ARM64"
+                  builder_arch = "arm64"
                   vcpkg_triplet = "arm64-windows-static"
                   toolset = ""
                   skip_ctest = "true"
@@ -194,7 +197,7 @@ jobs:
         env:
           BUILDER_DOWNLOAD_URL: ${{ secrets.BUILDER_DOWNLOAD_URL }}
           BUILDER_BACKEND_URL: ${{ secrets.BUILDER_BACKEND_URL }}
-          BUILDER_CLIENT_NAME: ${{ secrets.BUILDER_CLIENT_NAME }}_windows-2022_${{ matrix.arch }}
+          BUILDER_CLIENT_NAME: ${{ secrets.BUILDER_CLIENT_NAME }}_windows-2022_${{ matrix.builder_arch }}
           BUILDER_YAML: ${{ steps.save-workflow-yaml.outputs.path }}
           BUILDER_ALLOW_SELF_SIGNED: ${{ secrets.BUILDER_ALLOW_SELF_SIGNED }}
           BUILDER_AUTH_USER: ${{ secrets.BUILDER_AUTH_USER }}
