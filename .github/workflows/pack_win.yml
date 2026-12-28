@@ -54,14 +54,59 @@ on:
         options:
           - "false"
           - "true"
+      smart_mode:
+        description: "Run builder in smart mode"
+        required: true
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "*"
 
 jobs:
   prepare:
     runs-on: windows-2022
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
+      has_tag: ${{ steps.check-tag.outputs.has_tag }}
     steps:
+      - name: Checkout repository for exact tag check
+        if: github.event_name == 'push'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - id: check-tag
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -ne "push") {
+            "has_tag=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            exit 0
+          }
+
+          $tagsOnCommit = @(git tag --points-at "${{ github.sha }}")
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to inspect git tags on commit ${{ github.sha }}."
+          }
+
+          if ($tagsOnCommit.Count -gt 0) {
+            Write-Host "Found exact tag(s) on ${{ github.sha }}: $($tagsOnCommit -join ', ')"
+            "has_tag=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          } else {
+            Write-Host "No git tag set directly on commit ${{ github.sha }}. Skipping build."
+            "has_tag=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          }
+
       - id: set-matrix
+        if: github.event_name != 'push' || steps.check-tag.outputs.has_tag == 'true'
         shell: pwsh
         run: |
           $selected = "${{ inputs.targets }}"
@@ -108,6 +153,7 @@ jobs:
 
   build:
     needs: prepare
+    if: github.event_name != 'push' || needs.prepare.outputs.has_tag == 'true'
     runs-on: windows-2022
     strategy:
       fail-fast: false
@@ -117,7 +163,7 @@ jobs:
       - name: Checkout PROJECT repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.ref }}
           path: external
           fetch-depth: 1
 
@@ -153,7 +199,7 @@ jobs:
           BUILDER_ALLOW_SELF_SIGNED: ${{ secrets.BUILDER_ALLOW_SELF_SIGNED }}
           BUILDER_AUTH_USER: ${{ secrets.BUILDER_AUTH_USER }}
           BUILDER_AUTH_PASS: ${{ secrets.BUILDER_AUTH_PASS }}
-          BUILDER_INPUT_REF: ${{ inputs.ref || github.ref }}
+          BUILDER_INPUT_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.ref }}
           BUILDER_INPUT_TARGETS: ${{ inputs.targets }}
           BUILDER_INPUT_CONFIGURATIONS: ${{ inputs.configurations }}
           BUILDER_INPUT_PROTOBUF_VERSION: ${{ inputs.protobuf_version }}
@@ -161,6 +207,7 @@ jobs:
           BUILDER_INPUT_ICU_TAG: ${{ inputs.icu_tag }}
           BUILDER_INPUT_GOOGLETEST_TAG: ${{ inputs.googletest_tag }}
           BUILDER_INPUT_WIN7_TARGET: ${{ inputs.win7_target }}
+          BUILDER_INPUT_SMART_MODE: ${{ inputs.smart_mode }}
           BUILDER_INPUT_MATRIX_ARCH: ${{ matrix.arch }}
           BUILDER_INPUT_MATRIX_CMAKE_ARCH: ${{ matrix.cmake_arch }}
           BUILDER_INPUT_MATRIX_VCPKG_TRIPLET: ${{ matrix.vcpkg_triplet }}
@@ -214,8 +261,15 @@ jobs:
             throw "Builder executable was not downloaded to $builderExe."
           }
 
-          Write-Host "Running builder for ${{ matrix.arch }}..."
-          & $builderExe
+          $smartMode = "${{ inputs.smart_mode }}" -match "^(?i:true|1|yes)$"
+          if ($smartMode) {
+            $builderArgs = @()
+          } else {
+            $builderArgs = @("--run-workflow-for-client", "--try-other-arch")
+          }
+
+          Write-Host "Running builder for ${{ matrix.arch }} (smart_mode=${{ inputs.smart_mode }}) with args: $($builderArgs -join ' ')"
+          & $builderExe @builderArgs
           if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE
           }
