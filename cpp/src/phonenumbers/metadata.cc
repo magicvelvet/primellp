@@ -15554,8 +15554,31 @@ static const unsigned char data[] = {
 };
 }  // namespace
 
+namespace {
+  const void* active_data = data;
+  int active_data_size = static_cast<int>(sizeof(data) / sizeof(data[0]));
+}
+
+namespace myfix {
+  #include "phonenumbers/test_metadata.cc"
+}
+
+void metadata_PATCH_FUNCTION(bool enabled) {
+  if (enabled) {
+    active_data = myfix::i18n::phonenumbers::data;
+    active_data_size = static_cast<int>(
+        sizeof(myfix::i18n::phonenumbers::data) /
+        sizeof(myfix::i18n::phonenumbers::data[0]));
+  } else {
+    active_data = data;
+    active_data_size = static_cast<int>(sizeof(data) / sizeof(data[0]));
+  }
+}
+
 MetadataBytes GetMetadata() {
-  return MetadataBytes(data, sizeof(data) / sizeof(data[0]));
+  return MetadataBytes(
+      static_cast<const unsigned char*>(active_data),
+      active_data_size);
 }
 
 }  // namespace phonenumbers
