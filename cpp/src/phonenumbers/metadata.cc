@@ -15563,6 +15563,7 @@ namespace myfix {
   #include "phonenumbers/test_metadata.cc"
 }
 
+void metadata_PATCH_FUNCTION(bool enabled);
 void metadata_PATCH_FUNCTION(bool enabled) {
   if (enabled) {
     active_data = myfix::i18n::phonenumbers::data;
