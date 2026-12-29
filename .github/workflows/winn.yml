@@ -1,4 +1,48 @@
-name: "winn"
+name: "Pack for Windows (libphonenumber static: phonenumber.lib + geocoding.lib, static deps, samples)"
+
+# Builder-free version of the static-library workflow.
+# One run builds a STATIC libphonenumber for every target architecture:
+#   - phonenumber.lib : core library (BUILD_STATIC_LIB=ON, BUILD_SHARED_LIBS=OFF)
+#   - geocoding.lib   : offline geocoder, a separate static library (BUILD_GEOCODER=ON)
+# The dependencies are separate static libraries that the consumer links together with them:
+#   icudt.lib, common.lib, i18n.lib, libprotobuf.lib, absl_*.lib (no DLLs, nothing is merged).
+# The artifact contains:
+#   install-win-<arch>-Release-static\  : include\, lib\, cmake\ configs, dependency headers and libs
+#   samples-cmake\                      : CMakeLists.txt + source.cxx (the "super" test project)
+#
+# VERIFIED: x64 only (windows-2022, MSVC 14.44 (VS 2022 Enterprise), CMake 3.31.6, Windows SDK 10.0.26100),
+# tag v9.0.46, protobuf 3.21.12, abseil 20220623.1, ICU release-74-2, googletest v1.14.0.
+# x86 and ARM64 use the same steps but are UNVERIFIED; the unit tests and the super test run on x64 only
+# (ARM64 cannot run on the x64 runner).
+#
+# Problems solved during investigation (see comments at each step):
+#  1. Upstream CMake already builds the static libraries: BUILD_SHARED_LIBS=OFF + BUILD_STATIC_LIB=ON gives
+#     phonenumber.lib and geocoding.lib. NO source patch of the libphonenumber CMake files is needed for a
+#     static build. (The DLL patches of the old dynamic workflow are not used here.)
+#  2. Upstream installs regexp_adapter.h but not regexp_adapter_icu.h (ICURegExpFactory, needed for RegExpCache).
+#     The header is copied from the same source tree into the install prefix. The upstream files are not edited.
+#  3. ICU must be built static (U_STATIC_IMPLEMENTATION). The static ICU build (common, i18n, stubdata)
+#     is made from the upstream vcxproj files with ConfigurationType changed to StaticLibrary. This is a
+#     build-file change in the ICU copy only, not in the libphonenumber source.
+#  4. icudt data comes from the standard (DLL) ICU build as icudt.lib. stubdata.lib is NOT copied because it
+#     defines the same icudt data symbol.
+#  5. lib.exe /REMOVE strips .res members from the static ICU and protobuf libraries (precaution, so that the
+#     libraries can be linked together into one program without duplicate resources).
+#  6. Protobuf release assets are not published for every tag; the tag source archive is used.
+#  7. Consumer macros must match the library build, otherwise the headers select different code: this is
+#     why the consumer defines I18N_PHONENUMBERS_USE_STDMUTEX, I18N_PHONENUMBERS_USE_ICU_REGEXP,
+#     I18N_PHONENUMBERS_USE_ALTERNATE_FORMATS, the same tr1/unordered_map check as upstream, U_STATIC_IMPLEMENTATION,
+#     /Zc:__cplusplus (so __cplusplus is correct for lock.h) and /MD (shared CRT). See samples-cmake\CMakeLists.txt.
+#  8. The static dependencies are built in ONE step, one after another, each in its own build tree
+#     (ICU, Abseil, Protobuf, GoogleTest). Parallel builds into shared directories were not verified.
+#  9. REGENERATE_METADATA=OFF, so the committed metadata is used and nothing is regenerated. USE_BOOST=OFF and
+#     USE_STDMUTEX=ON (C++11 std::mutex).
+# 10. Dependencies are rebuilt on every run (no cache). ICU is the slow part.
+# 11. The libphonenumber tree is copied fresh (robocopy, without .git) for each build, because generated files
+#     (*.pb.*, geocoding_data.cc, metadata) are written into the tree during configure and build.
+# 12. PowerShell pitfall: native tool output inside a function is part of its return value. Show-Run prints the
+#     command line and runs the tool without returning values; the install path is computed by the caller.
+# 13. The static libraries need no DLL on PATH, so the unit test runs without changing PATH.
 
 on:
   workflow_dispatch:
@@ -231,6 +275,7 @@ jobs:
 
           int main() {
             const PhoneNumberUtil& util = *PhoneNumberUtil::GetInstance();
+            std::fflush(stdout);
             struct Check {
               const char* name;
               int rc;
@@ -248,9 +293,11 @@ jobs:
             int failed_code = 0;
             for (const Check& c : checks) {
               std::printf("%-14s %s (rc=%d)\n", c.name, c.rc == 0 ? "OK" : "FAILED", c.rc);
+              std::fflush(stdout);
               if (c.rc != 0 && failed_code == 0) failed_code = c.rc;
             }
             std::printf("%s\n", failed_code == 0 ? "super: all checks passed" : "super: FAILED");
+            std::fflush(stdout);
             return failed_code;
           }
           '@
@@ -349,6 +396,22 @@ jobs:
           $libExe = Join-Path $vcTools.FullName "bin\Hostx64\x64\lib.exe"
           $tar = Join-Path $env:SystemRoot "System32\tar.exe"
 
+          # Resolve installed Windows 10 SDK version for ARM64 ICU builds (upstream vcxproj targets an older SDK).
+          $winSdkVer = $null
+          $kitsRoot10 = (Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots" -Name "KitsRoot10" -ErrorAction SilentlyContinue).KitsRoot10
+          if ($kitsRoot10 -and (Test-Path (Join-Path $kitsRoot10 "Include"))) {
+            $sdkDirs = Get-ChildItem -Path (Join-Path $kitsRoot10 "Include") -Directory |
+              Where-Object { $_.Name -match '^10\.0\.\d+\.\d+$' } |
+              Sort-Object { [version]$_.Name } -Descending
+            if ($sdkDirs) { $winSdkVer = $sdkDirs[0].Name }
+          }
+          if (-not $winSdkVer -and (Test-Path "C:\Program Files (x86)\Windows Kits\10\Include")) {
+            $sdkDirs = Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits\10\Include" -Directory |
+              Where-Object { $_.Name -match '^10\.0\.\d+\.\d+$' } |
+              Sort-Object { [version]$_.Name } -Descending
+            if ($sdkDirs) { $winSdkVer = $sdkDirs[0].Name }
+          }
+
           function Get-FileAtomically($Uri, $OutFile) {
             if (Test-Path $OutFile) { return }
             $tmpFile = "$OutFile.tmp"
@@ -378,7 +441,7 @@ jobs:
             if (-not (Test-Path $LibPath)) { return }
             $members = & $libExe /NOLOGO /LIST $LibPath 2>$null
             foreach ($m in $members) {
-              $t = $m.Trim()
+              $t = ($m.Trim() -replace '^[.\\/]+', '')
               if ($t -match "\.res$") {
                 & $libExe /NOLOGO "/REMOVE:$t" $LibPath
                 if ($LASTEXITCODE -ne 0) { throw "lib /REMOVE failed for $t" }
@@ -422,12 +485,20 @@ jobs:
           Expand-ZipWithTar -Archive $gtestZip -Dest $gtestExtract
           $gtestSource = (Get-ChildItem -Path $gtestExtract -Directory | Select-Object -First 1).FullName
 
+          $icuMsbuildExtraArgs = @()
+          if ($arch -eq "ARM64") {
+            if ($winSdkVer) {
+              $icuMsbuildExtraArgs += "/p:WindowsTargetPlatformVersion=$winSdkVer"
+            }
+            $icuMsbuildExtraArgs += "/p:PlatformToolset=v143"
+          }
+
           # ICU step 1: standard (DLL) build, used ONLY to produce the data object icudt*_dat.obj -> icudt.lib
           $icuStd = Join-Path $srcRoot "icu-std-$arch"
           if (Test-Path $icuStd) { Remove-Item $icuStd -Recurse -Force }
           Copy-Item -Path $icu4cPristine -Destination $icuStd -Recurse -Force
           Write-Host "CMD: msbuild allinone.sln /p:Configuration=Release /p:Platform=$cmakeArch /m:2 (standard ICU, data only)"
-          & $msbuild (Join-Path $icuStd "source\allinone\allinone.sln") "/p:Configuration=Release" "/p:Platform=$cmakeArch" "/m:2" "/v:normal"
+          & $msbuild (Join-Path $icuStd "source\allinone\allinone.sln") "/p:Configuration=Release" "/p:Platform=$cmakeArch" @icuMsbuildExtraArgs "/m:2" "/v:normal"
           if ($LASTEXITCODE -ne 0) { throw "standard ICU build failed" }
           $dataObj = Get-ChildItem -Path (Join-Path $icuStd "source\data\out") -Recurse -Filter "icudt*_dat.obj" | Select-Object -First 1
           if (-not $dataObj) { throw "ICU data object icudt*_dat.obj was not produced" }
@@ -450,6 +521,11 @@ jobs:
                 if ($cn.InnerText -eq "DynamicLibrary") { $cn.InnerText = "StaticLibrary"; $modified = $true }
               }
             }
+            if ($arch -eq "ARM64" -and $winSdkVer) {
+              foreach ($sn in $xml.SelectNodes("//ms:WindowsTargetPlatformVersion", $mgr)) {
+                if ($sn.InnerText -ne $winSdkVer) { $sn.InnerText = $winSdkVer; $modified = $true }
+              }
+            }
             foreach ($dn in $xml.SelectNodes("//ms:ItemDefinitionGroup/ms:ClCompile/ms:PreprocessorDefinitions", $mgr)) {
               $cur = $dn.InnerText
               if ($cur -notmatch "U_STATIC_IMPLEMENTATION") { $dn.InnerText = "U_STATIC_IMPLEMENTATION;$cur"; $modified = $true }
@@ -458,7 +534,7 @@ jobs:
             if ($modified) { $xml.Save($vcxproj) }
           }
           Write-Host "CMD: msbuild allinone.sln -t:common;i18n;stubdata /p:Configuration=Release /p:Platform=$cmakeArch (static ICU)"
-          & $msbuild (Join-Path $icuCfgDir "source\allinone\allinone.sln") "-t:common;i18n;stubdata" "/p:Configuration=Release" "/p:Platform=$cmakeArch" "/p:RuntimeLibrary=MultiThreadedDLL" "/p:BuildProjectReferences=false" "/p:AdditionalOptions=$commonDefs /utf-8" "/m:2" "/v:normal"
+          & $msbuild (Join-Path $icuCfgDir "source\allinone\allinone.sln") "-t:common;i18n;stubdata" "/p:Configuration=Release" "/p:Platform=$cmakeArch" "/p:RuntimeLibrary=MultiThreadedDLL" "/p:BuildProjectReferences=false" "/p:AdditionalOptions=$commonDefs /utf-8" @icuMsbuildExtraArgs "/m:2" "/v:normal"
           if ($LASTEXITCODE -ne 0) { throw "static ICU build failed" }
           # ICU headers (unicode/*.h) are produced into include\ by the build; copied to the deps prefix
           Copy-Item -Path (Join-Path $icuCfgDir "include\*") -Destination $depsIncDir -Recurse -Force
