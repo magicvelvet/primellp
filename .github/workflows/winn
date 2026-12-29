@@ -1,0 +1,717 @@
+name: "winn"
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref to build (e.g. refs/tags/v9.0.46, refs/heads/master, or a commit SHA)"
+        required: false
+        default: "refs/tags/v9.0.46"
+        type: string
+      targets:
+        description: "Target architectures to build"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - x86
+          - x64
+          - ARM64
+      sequential:
+        description: "Run matrix jobs one by one (true) or simultaneously (false)"
+        required: true
+        default: "true"
+        type: choice
+        options:
+          - "true"
+          - "false"
+      protobuf_version:
+        description: "Protobuf release tag without leading v (e.g. 3.21.12 or 29.3)"
+        required: true
+        default: "3.21.12"
+        type: string
+      abseil_version:
+        description: "Abseil release tag (e.g. 20220623.1)"
+        required: true
+        default: "20220623.1"
+        type: string
+      icu_tag:
+        description: "ICU release tag (e.g. release-74-2)"
+        required: true
+        default: "release-74-2"
+        type: string
+      googletest_tag:
+        description: "GoogleTest release tag (e.g. v1.14.0)"
+        required: true
+        default: "v1.14.0"
+        type: string
+      win7_target:
+        description: "Set Windows 7 target macros (_WIN32_WINNT=0x0601, WINVER=0x0601)"
+        required: true
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+jobs:
+  prepare:
+    runs-on: windows-2022
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - id: set-matrix
+        shell: pwsh
+        run: |
+          $selected = "${{ inputs.targets }}"
+          if ($selected -eq "all") {
+            $archs = @("x86", "x64", "ARM64")
+          } else {
+            $archs = @($selected)
+          }
+
+          $entries = foreach ($arch in $archs) {
+            switch ($arch) {
+              "x86"   { @{ arch = "x86";   cmake_arch = "Win32";  skip_ctest = "false" } }
+              "x64"   { @{ arch = "x64";   cmake_arch = "x64";    skip_ctest = "false" } }
+              "ARM64" { @{ arch = "ARM64"; cmake_arch = "ARM64";  skip_ctest = "true" } }
+            }
+          }
+
+          $matrix = @{ include = @($entries) } | ConvertTo-Json -Depth 10 -Compress
+          "matrix=$matrix" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+  build:
+    needs: prepare
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ inputs.sequential == 'true' && 1 || 3 }}
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    steps:
+      # The project is checked out into ./external (so external/cpp is the CMake project).
+      - name: Checkout PROJECT repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          path: external
+          fetch-depth: 1
+
+      # The "super" test project: samples-cmake\CMakeLists.txt and samples-cmake\source.cxx.
+      # They are written here so that every run starts from the same files, and they are part of the artifact.
+      - name: Write super test project (samples-cmake)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ws = $env:GITHUB_WORKSPACE
+          $utf8 = New-Object System.Text.UTF8Encoding($false)
+          function Write-Text([string]$Path, [string]$Content) {
+            New-Item -ItemType Directory -Path (Split-Path -Parent $Path) -Force | Out-Null
+            [IO.File]::WriteAllText($Path, $Content, $utf8)
+          }
+
+          $sourceCxx = @'
+          // source.cxx - test program (the "super" project) for the STATIC libphonenumber.
+          // Links phonenumber.lib + geocoding.lib and the static dependencies of the install prefix
+          // (ICU, protobuf, Abseil). Exit code 0 = every check passed; each failed check returns its own code.
+
+          #include "phonenumbers/phonenumbermatch.h"
+          #include "phonenumbers/phonenumbermatcher.h"
+          #include "phonenumbers/phonenumberutil.h"
+          #include <phonenumbers/phonenumber.pb.h>
+          #include "phonenumbers/shortnumberinfo.h"
+          #include "phonenumbers/phonemetadata.pb.h"
+          #include "phonenumbers/asyoutypeformatter.h"
+          #include "phonenumbers/logger.h"
+          #include "phonenumbers/matcher_api.h"
+          #include "phonenumbers/regexp_adapter.h"
+          #include "phonenumbers/regexp_cache.h"
+          #include "phonenumbers/region_code.h"
+          #include "phonenumbers/shortnumberinfo.h"
+          #include "phonenumbers/unicodestring.h"
+          // Always enabled: the static library includes the geocoder (geocoding.lib).
+          #include "phonenumbers/geocoding/phonenumber_offline_geocoder.h"
+          // Needed for ICURegExpFactory (RegExpCache). Copied into the install prefix by the build step.
+          #include "phonenumbers/regexp_adapter_icu.h"
+
+          #include <cstdio>
+          #include <memory>
+          #include <string>
+          #include <type_traits>
+
+          using namespace i18n::phonenumbers;
+
+          namespace {
+
+          // phonenumberutil.h: Parse, Format, IsValidNumber, GetRegionCodeForNumber
+          int check_core(const PhoneNumberUtil& util) {
+            PhoneNumber number;
+            if (util.Parse("+1 650 253 0000", "US", &number) != PhoneNumberUtil::NO_PARSING_ERROR) return 1;
+            std::string e164;
+            util.Format(number, PhoneNumberUtil::E164, &e164);
+            if (e164 != "+16502530000") return 2;
+            if (!util.IsValidNumber(number)) return 3;
+            std::string region;
+            util.GetRegionCodeForNumber(number, &region);
+            if (region != "US") return 4;
+            return 0;
+          }
+
+          // phonenumbermatcher.h (PhoneNumberMatcher::Leniency) and phonenumbermatch.h (PhoneNumberMatch)
+          int check_matcher(const PhoneNumberUtil& util) {
+            PhoneNumberMatcher matcher(util, "Call +1 650 253 0000 now", "US", PhoneNumberMatcher::VALID, 100);
+            PhoneNumberMatch match;
+            if (!matcher.Next(&match)) return 10;
+            if (match.number().country_code() != 1) return 11;
+            if (match.start() != 5) return 12;
+            return 0;
+          }
+
+          // shortnumberinfo.h
+          int check_short_number() {
+            ShortNumberInfo short_info;
+            if (short_info.GetExampleShortNumber("US").empty()) return 20;
+            return 0;
+          }
+
+          // asyoutypeformatter.h: owned by the caller, obtained from PhoneNumberUtil::GetAsYouTypeFormatter()
+          int check_as_you_type(const PhoneNumberUtil& util) {
+            std::unique_ptr<AsYouTypeFormatter> formatter(util.GetAsYouTypeFormatter("US"));
+            if (!formatter) return 30;
+            std::string out;
+            const char* digits = "6502530000";
+            for (const char* p = digits; *p != '\0'; ++p) {
+              formatter->InputDigit(*p, &out);
+            }
+            if (out != "(650) 253-0000") return 31;
+            return 0;
+          }
+
+          // logger.h: Logger::impl_ is set and read through the public API
+          int check_logger() {
+            NullLogger* quiet = new NullLogger();
+            Logger* previous = Logger::set_logger_impl(quiet);
+            Logger* now = Logger::mutable_logger_impl();
+            Logger::set_logger_impl(previous);
+            delete quiet;
+            if (now != quiet) return 40;
+            return 0;
+          }
+
+          // matcher_api.h (interface), region_code.h, unicodestring.h
+          int check_helpers() {
+            static_assert(std::is_abstract<MatcherApi>::value, "MatcherApi must be an interface");
+            if (std::string(RegionCode::ZZ()) != "ZZ") return 50;
+            UnicodeString text("abc");
+            if (!(text == UnicodeString("abc"))) return 51;
+            return 0;
+          }
+
+          // regexp_adapter.h, regexp_adapter_icu.h, regexp_cache.h
+          int check_regexp_cache() {
+            ICURegExpFactory factory;
+            RegExpCache cache(factory, 16);
+            const RegExp& re = cache.GetRegExp("\\d{3}-\\d{4}");
+            if (!re.FullMatch("555-1234")) return 60;
+            if (re.FullMatch("5551234")) return 61;
+            return 0;
+          }
+
+          // phonenumber_offline_geocoder.h (geocoding.lib)
+          int check_geocoder(const PhoneNumberUtil& util) {
+            PhoneNumber number;
+            util.Parse("+1 650 253 0000", "US", &number);
+            PhoneNumberOfflineGeocoder geocoder;
+            std::string description = geocoder.GetDescriptionForNumber(number, "en");
+            return description.empty() ? 70 : 0;
+          }
+
+          }  // namespace
+
+          int main() {
+            const PhoneNumberUtil& util = *PhoneNumberUtil::GetInstance();
+            struct Check {
+              const char* name;
+              int rc;
+            };
+            const Check checks[] = {
+                {"core", check_core(util)},
+                {"matcher", check_matcher(util)},
+                {"short_number", check_short_number()},
+                {"as_you_type", check_as_you_type(util)},
+                {"logger", check_logger()},
+                {"helpers", check_helpers()},
+                {"regexp_cache", check_regexp_cache()},
+                {"geocoder", check_geocoder(util)},
+            };
+            int failed_code = 0;
+            for (const Check& c : checks) {
+              std::printf("%-14s %s (rc=%d)\n", c.name, c.rc == 0 ? "OK" : "FAILED", c.rc);
+              if (c.rc != 0 && failed_code == 0) failed_code = c.rc;
+            }
+            std::printf("%s\n", failed_code == 0 ? "super: all checks passed" : "super: FAILED");
+            return failed_code;
+          }
+          '@
+          Write-Text (Join-Path $ws "samples-cmake\source.cxx") $sourceCxx
+
+          # Consumer CMake project. It mirrors the macros that the library build used (see problem 7 above).
+          $superCmake = @'
+          cmake_minimum_required(VERSION 3.16)
+          project(super CXX)
+
+          # Test project for the STATIC libphonenumber (phonenumber.lib + geocoding.lib + static dependencies).
+          # Install prefix: the folder produced by the build (headers, lib\, cmake\ configs).
+          # Default: install-win-x64-Release-static next to samples-cmake. Override: -DLPN_PREFIX=<path>.
+          set(LPN_PREFIX "${CMAKE_CURRENT_LIST_DIR}/../install-win-x64-Release-static"
+              CACHE PATH "libphonenumber static install prefix")
+          foreach (_req phonenumber.lib geocoding.lib)
+            if (NOT EXISTS "${LPN_PREFIX}/lib/${_req}")
+              message(FATAL_ERROR "${_req} not found in ${LPN_PREFIX}/lib")
+            endif ()
+          endforeach ()
+
+          set(CMAKE_CXX_STANDARD 17)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          # The libraries are built with the shared CRT (/MD); the consumer must use the same CRT.
+          set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
+
+          # The library's public headers depend on these macros (same logic as libphonenumber's cpp/CMakeLists.txt):
+          # they change the types seen by the consumer, so they must match the library build.
+          include(CheckIncludeFileCXX)
+          check_include_file_cxx("tr1/unordered_map" HAVE_CXX_TR1_UNORDERED_MAP)
+
+          add_executable(super source.cxx)
+
+          target_compile_definitions(super PRIVATE
+            WIN32 WIN32_LEAN_AND_MEAN NOMINMAX
+            U_STATIC_IMPLEMENTATION               # ICU is linked statically
+            I18N_PHONENUMBERS_USE_STDMUTEX        # libphonenumber built with USE_STDMUTEX=ON, no Boost
+            I18N_PHONENUMBERS_USE_ICU_REGEXP
+            I18N_PHONENUMBERS_USE_ALTERNATE_FORMATS)
+          if (HAVE_CXX_TR1_UNORDERED_MAP)
+            target_compile_definitions(super PRIVATE I18N_PHONENUMBERS_USE_TR1_UNORDERED_MAP)
+          endif ()
+          # /Zc:__cplusplus makes __cplusplus correct, so the headers select the same mutex code as the library.
+          target_compile_options(super PRIVATE /utf-8 /EHsc /Zc:__cplusplus)
+          target_include_directories(super PRIVATE "${LPN_PREFIX}/include")
+
+          # Static dependencies (ICU, protobuf, Abseil) that the library and its headers need.
+          # The libphonenumber libraries and the test/tool libraries are excluded from the glob.
+          file(GLOB _lpn_all_libs "${LPN_PREFIX}/lib/*.lib")
+          set(_lpn_static_deps "")
+          foreach (_lib IN LISTS _lpn_all_libs)
+            get_filename_component(_name "${_lib}" NAME)
+            if (NOT _name MATCHES "^(phonenumber|geocoding|gtest|gtest_main|gmock|gmock_main|libprotoc|libprotobuf-lite)\\.lib$")
+              list(APPEND _lpn_static_deps "${_lib}")
+            endif ()
+          endforeach ()
+
+          target_link_libraries(super PRIVATE
+            "${LPN_PREFIX}/lib/geocoding.lib"
+            "${LPN_PREFIX}/lib/phonenumber.lib"
+            ${_lpn_static_deps}
+            advapi32 dbghelp)
+          '@
+          Write-Text (Join-Path $ws "samples-cmake\CMakeLists.txt") $superCmake
+          Get-ChildItem -Path (Join-Path $ws "samples-cmake") -Recurse -File | ForEach-Object { $_.FullName }
+
+      # Static ICU, Abseil, Protobuf and GoogleTest.
+      # Everything is built in this one step, one after another (no parallel builds into the same tree).
+      # Installed into RUNNER_TEMP\lpn-deps-<arch>-Release (deps prefix, copied into the install prefix later).
+      - name: Build static ICU, Abseil, Protobuf and GoogleTest (${{ matrix.arch }})
+        shell: pwsh
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          CMAKE_ARCH: ${{ matrix.cmake_arch }}
+          WIN7_TARGET: ${{ inputs.win7_target }}
+          ICU_TAG: ${{ inputs.icu_tag }}
+          ABSEIL_VERSION: ${{ inputs.abseil_version }}
+          PROTOBUF_VERSION: ${{ inputs.protobuf_version }}
+          GOOGLETEST_TAG: ${{ inputs.googletest_tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+          [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+
+          $arch = $env:TARGET_ARCH; $cmakeArch = $env:CMAKE_ARCH; $cfg = "Release"
+          $tmp = $env:RUNNER_TEMP
+          $win7 = ($env:WIN7_TARGET -eq "true")
+          $commonDefs = "/DWIN32_LEAN_AND_MEAN /DNOMINMAX /DWIN32"
+          if ($win7) { $commonDefs += " /D_WIN32_WINNT=0x0601 /DWINVER=0x0601" }
+
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.Component.MSBuild -property installationPath | Select-Object -First 1
+          if (-not $vs) { throw "Visual Studio installation not found" }
+          $msbuild = Join-Path $vs "MSBuild\Current\Bin\amd64\msbuild.exe"
+          $vcTools = Get-ChildItem -Path (Join-Path $vs "VC\Tools\MSVC") -Directory | Sort-Object Name -Descending | Select-Object -First 1
+          if (-not $vcTools) { throw "MSVC toolset not found" }
+          $libExe = Join-Path $vcTools.FullName "bin\Hostx64\x64\lib.exe"
+          $tar = Join-Path $env:SystemRoot "System32\tar.exe"
+
+          function Get-FileAtomically($Uri, $OutFile) {
+            if (Test-Path $OutFile) { return }
+            $tmpFile = "$OutFile.tmp"
+            if (Test-Path $tmpFile) { Remove-Item $tmpFile -Force }
+            try {
+              Invoke-WebRequest -Uri $Uri -OutFile $tmpFile -UseBasicParsing
+              Move-Item -Path $tmpFile -Destination $OutFile -Force
+            } catch {
+              if (Test-Path $tmpFile) { Remove-Item $tmpFile -Force -ErrorAction SilentlyContinue }
+              throw
+            }
+          }
+
+          # tar.exe reads zip files; Expand-Archive is not used.
+          function Expand-ZipWithTar($Archive, $Dest) {
+            if (Test-Path $Dest) { return }
+            $tmpDest = "$Dest.tmp"
+            if (Test-Path $tmpDest) { Remove-Item $tmpDest -Recurse -Force }
+            New-Item -ItemType Directory -Path $tmpDest -Force | Out-Null
+            & $tar -xf $Archive -C $tmpDest
+            if ($LASTEXITCODE -ne 0) { throw "tar failed for $Archive" }
+            Move-Item -Path $tmpDest -Destination $Dest
+          }
+
+          # Static libs must not carry .res members (precaution: they would clash when libraries are linked together).
+          function Remove-ResMembersFromLib($LibPath) {
+            if (-not (Test-Path $LibPath)) { return }
+            $members = & $libExe /NOLOGO /LIST $LibPath 2>$null
+            foreach ($m in $members) {
+              $t = $m.Trim()
+              if ($t -match "\.res$") {
+                & $libExe /NOLOGO "/REMOVE:$t" $LibPath
+                if ($LASTEXITCODE -ne 0) { throw "lib /REMOVE failed for $t" }
+              }
+            }
+          }
+
+          $srcRoot = Join-Path $tmp "lpn-src-$arch"
+          $depsPrefix = Join-Path $tmp "lpn-deps-$arch-$cfg"
+          $depsLibDir = Join-Path $depsPrefix "lib"
+          $depsIncDir = Join-Path $depsPrefix "include"
+          New-Item -ItemType Directory -Path $srcRoot, $depsPrefix, $depsLibDir, $depsIncDir, (Join-Path $depsPrefix "bin") -Force | Out-Null
+
+          $direntHeader = Join-Path $srcRoot "dirent.h"
+          Get-FileAtomically -Uri "https://raw.githubusercontent.com/tronkko/dirent/master/include/dirent.h" -OutFile $direntHeader
+          Copy-Item -Path $direntHeader -Destination (Join-Path $depsIncDir "dirent.h") -Force
+
+          # Sources at the requested versions
+          $icuZip = Join-Path $srcRoot "icu-$($env:ICU_TAG).zip"
+          Get-FileAtomically -Uri "https://github.com/unicode-org/icu/archive/refs/tags/$($env:ICU_TAG).zip" -OutFile $icuZip
+          $icuExtract = Join-Path $srcRoot "icu-src"
+          Expand-ZipWithTar -Archive $icuZip -Dest $icuExtract
+          $icu4cPristine = Join-Path (Get-ChildItem -Path $icuExtract -Directory | Select-Object -First 1).FullName "icu4c"
+
+          $abslZip = Join-Path $srcRoot "abseil-$($env:ABSEIL_VERSION).zip"
+          Get-FileAtomically -Uri "https://github.com/abseil/abseil-cpp/archive/refs/tags/$($env:ABSEIL_VERSION).zip" -OutFile $abslZip
+          $abslExtract = Join-Path $srcRoot "absl-src"
+          Expand-ZipWithTar -Archive $abslZip -Dest $abslExtract
+          $abslSource = (Get-ChildItem -Path $abslExtract -Directory | Select-Object -First 1).FullName
+
+          # Protobuf: tag source archive (the release asset is not published for every tag).
+          $pbZip = Join-Path $srcRoot "protobuf-$($env:PROTOBUF_VERSION).zip"
+          Get-FileAtomically -Uri "https://github.com/protocolbuffers/protobuf/archive/refs/tags/v$($env:PROTOBUF_VERSION).zip" -OutFile $pbZip
+          $pbExtract = Join-Path $srcRoot "pb-src"
+          Expand-ZipWithTar -Archive $pbZip -Dest $pbExtract
+          $pbSource = (Get-ChildItem -Path $pbExtract -Directory | Select-Object -First 1).FullName
+
+          $gtestZip = Join-Path $srcRoot "googletest-$($env:GOOGLETEST_TAG).zip"
+          Get-FileAtomically -Uri "https://github.com/google/googletest/archive/refs/tags/$($env:GOOGLETEST_TAG).zip" -OutFile $gtestZip
+          $gtestExtract = Join-Path $srcRoot "gtest-src"
+          Expand-ZipWithTar -Archive $gtestZip -Dest $gtestExtract
+          $gtestSource = (Get-ChildItem -Path $gtestExtract -Directory | Select-Object -First 1).FullName
+
+          # ICU step 1: standard (DLL) build, used ONLY to produce the data object icudt*_dat.obj -> icudt.lib
+          $icuStd = Join-Path $srcRoot "icu-std-$arch"
+          if (Test-Path $icuStd) { Remove-Item $icuStd -Recurse -Force }
+          Copy-Item -Path $icu4cPristine -Destination $icuStd -Recurse -Force
+          Write-Host "CMD: msbuild allinone.sln /p:Configuration=Release /p:Platform=$cmakeArch /m:2 (standard ICU, data only)"
+          & $msbuild (Join-Path $icuStd "source\allinone\allinone.sln") "/p:Configuration=Release" "/p:Platform=$cmakeArch" "/m:2" "/v:normal"
+          if ($LASTEXITCODE -ne 0) { throw "standard ICU build failed" }
+          $dataObj = Get-ChildItem -Path (Join-Path $icuStd "source\data\out") -Recurse -Filter "icudt*_dat.obj" | Select-Object -First 1
+          if (-not $dataObj) { throw "ICU data object icudt*_dat.obj was not produced" }
+          & $libExe /NOLOGO "/OUT:$(Join-Path $depsLibDir 'icudt.lib')" $dataObj.FullName
+          if ($LASTEXITCODE -ne 0) { throw "lib.exe failed for ICU data" }
+
+          # ICU step 2: static common/i18n/stubdata (U_STATIC_IMPLEMENTATION). stubdata.lib is NOT copied.
+          $icuCfgDir = Join-Path $srcRoot "icu-static-$arch"
+          if (Test-Path $icuCfgDir) { Remove-Item $icuCfgDir -Recurse -Force }
+          Copy-Item -Path $icu4cPristine -Destination $icuCfgDir -Recurse -Force
+          $icuStaticProjects = @("common.vcxproj", "i18n.vcxproj", "stubdata.vcxproj")
+          Get-ChildItem -Path (Join-Path $icuCfgDir "source") -Filter "*.vcxproj" -Recurse | ForEach-Object {
+            $vcxproj = $_.FullName
+            [xml]$xml = Get-Content -Path $vcxproj
+            $mgr = New-Object System.Xml.XmlNamespaceManager($xml.NameTable)
+            $mgr.AddNamespace("ms", $xml.DocumentElement.NamespaceURI)
+            $modified = $false
+            if ($icuStaticProjects -contains $_.Name) {
+              foreach ($cn in $xml.SelectNodes("//ms:ConfigurationType", $mgr)) {
+                if ($cn.InnerText -eq "DynamicLibrary") { $cn.InnerText = "StaticLibrary"; $modified = $true }
+              }
+            }
+            foreach ($dn in $xml.SelectNodes("//ms:ItemDefinitionGroup/ms:ClCompile/ms:PreprocessorDefinitions", $mgr)) {
+              $cur = $dn.InnerText
+              if ($cur -notmatch "U_STATIC_IMPLEMENTATION") { $dn.InnerText = "U_STATIC_IMPLEMENTATION;$cur"; $modified = $true }
+              if ($cur -notmatch "U_CHARSET_IS_UTF8") { $dn.InnerText = "U_CHARSET_IS_UTF8;$($dn.InnerText)"; $modified = $true }
+            }
+            if ($modified) { $xml.Save($vcxproj) }
+          }
+          Write-Host "CMD: msbuild allinone.sln -t:common;i18n;stubdata /p:Configuration=Release /p:Platform=$cmakeArch (static ICU)"
+          & $msbuild (Join-Path $icuCfgDir "source\allinone\allinone.sln") "-t:common;i18n;stubdata" "/p:Configuration=Release" "/p:Platform=$cmakeArch" "/p:RuntimeLibrary=MultiThreadedDLL" "/p:BuildProjectReferences=false" "/p:AdditionalOptions=$commonDefs /utf-8" "/m:2" "/v:normal"
+          if ($LASTEXITCODE -ne 0) { throw "static ICU build failed" }
+          # ICU headers (unicode/*.h) are produced into include\ by the build; copied to the deps prefix
+          Copy-Item -Path (Join-Path $icuCfgDir "include\*") -Destination $depsIncDir -Recurse -Force
+          if (-not (Test-Path (Join-Path $depsIncDir "unicode\locid.h"))) { throw "ICU headers incomplete: unicode\locid.h missing" }
+          foreach ($n in @("common.lib", "i18n.lib")) {
+            $f = Get-ChildItem -Path $icuCfgDir -Filter $n -Recurse | Select-Object -First 1
+            if (-not $f) { throw "static ICU library $n was not built" }
+            $dest = Join-Path $depsLibDir $n
+            Copy-Item -Path $f.FullName -Destination $dest -Force
+            Remove-ResMembersFromLib -LibPath $dest
+          }
+
+          # Abseil (static)
+          $abslBuild = Join-Path $srcRoot "build-absl-$arch-$cfg"
+          if (Test-Path $abslBuild) { Remove-Item $abslBuild -Recurse -Force }
+          & cmake -S $abslSource -B $abslBuild -G "Visual Studio 17 2022" -A $cmakeArch "-DCMAKE_INSTALL_PREFIX=$depsPrefix" -DCMAKE_CXX_STANDARD=17 -DABSL_PROPAGATE_CXX_STD=ON "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL" "-DCMAKE_C_FLAGS=/MD $commonDefs /utf-8" "-DCMAKE_CXX_FLAGS=/MD $commonDefs /EHsc /Zc:__cplusplus /utf-8" -DBUILD_SHARED_LIBS=OFF -DABSL_BUILD_TESTING=OFF
+          if ($LASTEXITCODE -ne 0) { throw "Abseil configure failed" }
+          & cmake --build $abslBuild --config $cfg --target install --parallel 2 --verbose
+          if ($LASTEXITCODE -ne 0) { throw "Abseil build failed" }
+
+          # Protobuf (static, Abseil from the package in the deps prefix)
+          $pbBuild = Join-Path $srcRoot "build-pb-$arch-$cfg"
+          if (Test-Path $pbBuild) { Remove-Item $pbBuild -Recurse -Force }
+          & cmake -S $pbSource -B $pbBuild -G "Visual Studio 17 2022" -A $cmakeArch "-DCMAKE_INSTALL_PREFIX=$depsPrefix" "-DCMAKE_PREFIX_PATH=$depsPrefix" -DCMAKE_CXX_STANDARD=17 "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL" "-DCMAKE_C_FLAGS=/MD $commonDefs /utf-8" "-DCMAKE_CXX_FLAGS=/MD $commonDefs /EHsc /Zc:__cplusplus /utf-8" -DBUILD_SHARED_LIBS=OFF -Dprotobuf_MSVC_STATIC_RUNTIME=OFF -Dprotobuf_BUILD_TESTS=OFF -Dprotobuf_BUILD_PROTOC_BINARIES=ON -Dprotobuf_ABSL_PROVIDER=package
+          if ($LASTEXITCODE -ne 0) { throw "Protobuf configure failed" }
+          & cmake --build $pbBuild --config $cfg --target install --parallel 2 --verbose
+          if ($LASTEXITCODE -ne 0) { throw "Protobuf build failed" }
+          Get-ChildItem -Path $depsLibDir -Filter "libprotobuf*.lib" | Where-Object { $_.Name -notlike "libprotobuf-lite*" } | ForEach-Object { Remove-ResMembersFromLib -LibPath $_.FullName }
+
+          # GoogleTest (static, for the libphonenumber_test executable)
+          $gtestBuild = Join-Path $srcRoot "build-gtest-$arch-$cfg"
+          if (Test-Path $gtestBuild) { Remove-Item $gtestBuild -Recurse -Force }
+          & cmake -S $gtestSource -B $gtestBuild -G "Visual Studio 17 2022" -A $cmakeArch "-DCMAKE_INSTALL_PREFIX=$depsPrefix" -DCMAKE_CXX_STANDARD=17 "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL" -Dgtest_force_shared_crt=ON "-DCMAKE_C_FLAGS=/MD $commonDefs /utf-8" "-DCMAKE_CXX_FLAGS=/MD $commonDefs /EHsc /Zc:__cplusplus /utf-8" -DBUILD_SHARED_LIBS=OFF -DBUILD_GMOCK=ON -DINSTALL_GTEST=ON
+          if ($LASTEXITCODE -ne 0) { throw "GoogleTest configure failed" }
+          & cmake --build $gtestBuild --config $cfg --target install --parallel 2 --verbose
+          if ($LASTEXITCODE -ne 0) { throw "GoogleTest build failed" }
+
+          Write-Host "=== Static dependencies in $depsPrefix ==="
+          Get-ChildItem -Path $depsLibDir -Filter "*.lib" | Select-Object -ExpandProperty Name
+
+      # Builds the STATIC libphonenumber (phonenumber.lib + geocoding.lib), runs the unit tests, installs the prefix,
+      # and tests the super project (samples-cmake) against it.
+      # Every cmake/tool command is printed to stdout before it runs (Show-Run).
+      - name: Build static libphonenumber, test, install, super test (${{ matrix.arch }})
+        shell: pwsh
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          CMAKE_ARCH: ${{ matrix.cmake_arch }}
+          WIN7_TARGET: ${{ inputs.win7_target }}
+          SKIP_CTEST: ${{ matrix.skip_ctest }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+          $arch = $env:TARGET_ARCH; $cmakeArch = $env:CMAKE_ARCH; $cfg = "Release"
+          $ws = $env:GITHUB_WORKSPACE
+          $tmp = $env:RUNNER_TEMP
+          $win7 = ($env:WIN7_TARGET -eq "true")
+          $runTests = ($env:SKIP_CTEST -ne "true")
+          $extRoot = Join-Path $ws "external"
+          $depsPrefix = Join-Path $tmp "lpn-deps-$arch-$cfg"
+          $libDir = Join-Path $depsPrefix "lib"
+          $depsIncDir = Join-Path $depsPrefix "include"
+          $srcRoot = Join-Path $tmp "lpn-src-$arch"
+          $samplesDir = Join-Path $ws "samples-cmake"
+          $installDir = Join-Path $ws "install-win-$arch-$cfg-static"
+          $buildDir = Join-Path $tmp "lpn-build-$arch-$cfg-static"
+          $treeDir = Join-Path $tmp "lpn-tree-$arch-$cfg-static"
+          $superBuildDir = Join-Path $tmp "samples-build-$arch-$cfg"
+          $artifactsFile = Join-Path $ws "artifacts.txt"
+          if (-not (Test-Path (Join-Path $extRoot "cpp\CMakeLists.txt"))) { throw "project sources not found in $extRoot" }
+          if (-not (Test-Path (Join-Path $depsPrefix "lib\icudt.lib"))) { throw "dependencies were not built in $depsPrefix" }
+          if (-not (Test-Path (Join-Path $samplesDir "source.cxx"))) { throw "samples-cmake\source.cxx not found" }
+
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.Component.MSBuild -property installationPath | Select-Object -First 1
+          $vcTools = Get-ChildItem -Path (Join-Path $vs "VC\Tools\MSVC") -Directory | Sort-Object Name -Descending | Select-Object -First 1
+          $dumpbin = Join-Path $vcTools.FullName "bin\Hostx64\x64\dumpbin.exe"
+
+          # Prints a native command line to stdout, then runs it. Throws on a non-zero exit code.
+          function Show-Run([string]$Exe, [string[]]$ArgList) {
+            $shown = @($Exe) + $ArgList | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }
+            Write-Host ("CMD: " + ($shown -join " "))
+            & $Exe @ArgList
+            if ($LASTEXITCODE -ne 0) { throw "$([IO.Path]::GetFileName($Exe)) failed with exit code $LASTEXITCODE" }
+          }
+
+          foreach ($d in @($buildDir, $installDir, $treeDir, $superBuildDir)) { if (Test-Path $d) { Remove-Item $d -Recurse -Force } }
+          if (Test-Path $artifactsFile) { Remove-Item $artifactsFile -Force }
+
+          # Fresh copy of the project tree (without .git): generated files are written into the tree during configure/build.
+          & robocopy.exe $extRoot $treeDir /E /XD .git /NFL /NDL /NJH /NJS /NP | Out-Null
+          if ($LASTEXITCODE -ge 8) { throw "robocopy failed ($LASTEXITCODE)" }
+          Get-ChildItem -Path $treeDir -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object {
+            if ($_.Attributes -band [System.IO.FileAttributes]::ReadOnly) { $_.Attributes = $_.Attributes -bxor [System.IO.FileAttributes]::ReadOnly }
+          }
+          $srcDir = Join-Path $treeDir "cpp"
+
+          # Flags shared by the library and its consumers
+          $incFlag = "/I`"$depsIncDir`""
+          $cFlags = "/MD /DWIN32_LEAN_AND_MEAN /DNOMINMAX /DWIN32 /DU_STATIC_IMPLEMENTATION /utf-8 $incFlag"
+          $cxxFlags = "/MD /DWIN32_LEAN_AND_MEAN /DNOMINMAX /DWIN32 /DU_STATIC_IMPLEMENTATION /EHsc /Zc:__cplusplus /utf-8 /DI18N_PHONENUMBERS_USE_STDMUTEX $incFlag"
+          if ($win7) { $cFlags += " /D_WIN32_WINNT=0x0601 /DWINVER=0x0601"; $cxxFlags += " /D_WIN32_WINNT=0x0601 /DWINVER=0x0601" }
+
+          $abslConfig = Get-ChildItem -Path $depsPrefix -Filter "abslConfig.cmake" -Recurse | Select-Object -First 1
+          $gtestConfig = Get-ChildItem -Path $depsPrefix -Filter "GTestConfig.cmake" -Recurse | Select-Object -First 1
+          $protoc = Get-ChildItem -Path $depsPrefix -Filter "protoc.exe" -Recurse | Select-Object -First 1
+
+          # Static libraries: BUILD_SHARED_LIBS=OFF, BUILD_STATIC_LIB=ON -> phonenumber.lib and geocoding.lib.
+          # REGENERATE_METADATA=OFF: the committed metadata is used.
+          Show-Run "cmake" @("-S", $srcDir, "-B", $buildDir, "-G", "Visual Studio 17 2022", "-A", $cmakeArch,
+            "-DCMAKE_INSTALL_PREFIX=$installDir", "-DCMAKE_INSTALL_LIBDIR=lib",
+            "-DCMAKE_PREFIX_PATH=$depsPrefix", "-DCMAKE_CXX_STANDARD=17", "-DABSL_PROPAGATE_CXX_STD=ON",
+            "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL", "-DCMAKE_C_FLAGS=$cFlags", "-DCMAKE_CXX_FLAGS=$cxxFlags",
+            "-DBUILD_SHARED_LIBS=OFF", "-DBUILD_STATIC_LIB=ON", "-DBUILD_GEOCODER=ON",
+            "-DBUILD_TESTING=ON", "-DREGENERATE_METADATA=OFF", "-DUSE_BOOST=OFF", "-DUSE_STDMUTEX=ON",
+            "-DICU_ROOT=$depsPrefix", "-DICU_I18N_INCLUDE_DIR=$depsIncDir",
+            "-DICU_I18N_LIB=$(Join-Path $libDir 'i18n.lib');$(Join-Path $libDir 'icudt.lib')",
+            "-DICU_UC_INCLUDE_DIR=$depsIncDir", "-DICU_UC_LIB=$(Join-Path $libDir 'common.lib')",
+            "-Dabsl_DIR=$($abslConfig.Directory.FullName)", "-DGTest_DIR=$($gtestConfig.Directory.FullName)",
+            "-DPROTOC_EXECUTABLE=$($protoc.FullName)")
+
+          # --parallel 2 is the runner limit.
+          Show-Run "cmake" @("--build", $buildDir, "--config", $cfg, "--parallel", "2", "--verbose")
+
+          # Unit tests. Skipped for ARM64 (cannot run on the x64 runner). The library is static: no DLL on PATH.
+          if ($runTests) {
+            Show-Run (Join-Path $buildDir "$cfg\libphonenumber_test.exe") @()
+          } else {
+            Write-Host "unit tests skipped (arch=$arch)"
+          }
+
+          # Install: phonenumber.lib, geocoding.lib, headers and the libphonenumber CMake config.
+          Show-Run "cmake" @("--build", $buildDir, "--config", $cfg, "--target", "install", "--parallel", "1")
+
+          # Abseil and Protobuf CMake packages + libraries go into the same prefix (consumers need them).
+          Show-Run "cmake" @("--install", (Join-Path $srcRoot "build-absl-$arch-$cfg"), "--config", $cfg, "--prefix", $installDir)
+          Show-Run "cmake" @("--install", (Join-Path $srcRoot "build-pb-$arch-$cfg"), "--config", $cfg, "--prefix", $installDir)
+
+          # ICU: headers (unicode/*.h) and static ICU libraries. Consumers define U_STATIC_IMPLEMENTATION.
+          New-Item -ItemType Directory -Path (Join-Path $installDir "include"), (Join-Path $installDir "lib") -Force | Out-Null
+          Copy-Item -Path (Join-Path $depsIncDir "*") -Destination (Join-Path $installDir "include") -Recurse -Force
+          foreach ($n in @("icudt.lib", "common.lib", "i18n.lib")) {
+            Copy-Item -Path (Join-Path $libDir $n) -Destination (Join-Path $installDir "lib\$n") -Force
+          }
+
+          # regexp_adapter_icu.h (ICURegExpFactory) is not installed by upstream; it is copied from the same source tree.
+          Copy-Item -Path (Join-Path $srcDir "src\phonenumbers\regexp_adapter_icu.h") -Destination (Join-Path $installDir "include\phonenumbers") -Force
+
+          $required = @(
+            "include\phonenumbers\phonenumberutil.h",
+            "include\phonenumbers\regexp_adapter_icu.h",
+            "include\phonenumbers\geocoding\phonenumber_offline_geocoder.h",
+            "include\unicode\locid.h",
+            "include\absl",
+            "include\google\protobuf",
+            "lib\phonenumber.lib",
+            "lib\geocoding.lib",
+            "lib\common.lib",
+            "lib\i18n.lib",
+            "lib\icudt.lib",
+            "lib\libprotobuf.lib"
+          )
+          foreach ($r in $required) {
+            $p = Join-Path $installDir $r
+            if (-not (Test-Path $p)) { throw "missing in install prefix: $p" }
+            Write-Host "OK: $r"
+          }
+          if (-not (Get-ChildItem -Path $installDir -Filter "abslConfig.cmake" -Recurse)) { throw "absl CMake config missing" }
+          if (-not (Get-ChildItem -Path $installDir -Filter "protobuf-config.cmake" -Recurse)) { throw "protobuf CMake config missing" }
+          if (Test-Path (Join-Path $installDir "bin\phonenumber.dll")) { throw "unexpected DLL in a static install" }
+
+          # The static libraries must carry the public symbols.
+          $symbols = & $dumpbin /nologo /symbols (Join-Path $installDir "lib\phonenumber.lib") | Out-String
+          if ($symbols -notmatch "PhoneNumberUtil") { throw "PhoneNumberUtil symbols not found in phonenumber.lib" }
+          $geoSymbols = & $dumpbin /nologo /symbols (Join-Path $installDir "lib\geocoding.lib") | Out-String
+          if ($geoSymbols -notmatch "PhoneNumberOfflineGeocoder") { throw "PhoneNumberOfflineGeocoder symbols not found in geocoding.lib" }
+          Write-Host "static symbol check OK"
+
+          # ---- Consumer test: samples-cmake (super project, source.cxx) against the static install prefix ----
+          Show-Run "cmake" @("-S", $samplesDir, "-B", $superBuildDir, "-G", "Visual Studio 17 2022", "-A", $cmakeArch, "-DLPN_PREFIX=$installDir")
+          Show-Run "cmake" @("--build", $superBuildDir, "--config", $cfg, "--verbose")
+          $superExe = Join-Path $superBuildDir "$cfg\super.exe"
+          if (-not (Test-Path $superExe)) { throw "super.exe was not produced" }
+
+          # The static consumer must not import any third-party DLL (only system DLLs and the MSVC runtime).
+          $sdeps = & $dumpbin /nologo /dependents $superExe | Out-String
+          Write-Host $sdeps
+          foreach ($bad in @("icu", "absl", "protobuf", "phonenumber", "geocoding")) {
+            if ($sdeps -match "(?im)^\s+\S*$bad\S*\.dll") { throw "super.exe imports a third-party DLL matching '$bad'" }
+          }
+
+          if ($runTests) {
+            Show-Run $superExe @()
+          } else {
+            Write-Host "super test run skipped (arch=$arch)"
+          }
+
+          # Artifacts: the static install prefix and the samples project (CMakeLists.txt + source.cxx).
+          # Written only after every check above passed.
+          $rel = @(
+            "install-win-$arch-$cfg-static",
+            "samples-cmake"
+          )
+          Set-Content -Path $artifactsFile -Value $rel -Encoding ascii
+          Get-Content $artifactsFile
+
+      - name: Resolve artifact paths from artifacts.txt (${{ matrix.arch }})
+        id: resolve-artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $manifestPath = Join-Path $env:GITHUB_WORKSPACE "artifacts.txt"
+          if (-not (Test-Path -LiteralPath $manifestPath)) {
+            throw "artifacts.txt was not found at $manifestPath."
+          }
+
+          $resolvedPaths = [System.Collections.Generic.List[string]]::new()
+          foreach ($rawLine in (Get-Content -LiteralPath $manifestPath)) {
+            $line = $rawLine.Trim()
+            if ([string]::IsNullOrWhiteSpace($line) -or $line.StartsWith("#")) {
+              continue
+            }
+
+            if ([System.IO.Path]::IsPathRooted($line)) {
+              $candidate = $line
+            } else {
+              $candidate = Join-Path $env:GITHUB_WORKSPACE $line
+            }
+
+            if (Test-Path -LiteralPath $candidate) {
+              $resolved = (Resolve-Path -LiteralPath $candidate).Path
+              if (-not $resolvedPaths.Contains($resolved)) {
+                $resolvedPaths.Add($resolved)
+              }
+            } else {
+              Write-Warning "Artifact path does not exist and will be skipped: $candidate"
+            }
+          }
+
+          if ($resolvedPaths.Count -eq 0) {
+            throw "No valid artifact paths were resolved from $manifestPath."
+          }
+
+          $delimiter = "EOF_" + [Guid]::NewGuid().ToString("N")
+          "artifact_paths<<$delimiter" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          foreach ($p in $resolvedPaths) {
+            $p | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+          $delimiter | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Upload Artifacts (${{ matrix.arch }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: libphonenumber-win-${{ matrix.arch }}-Release
+          path: ${{ steps.resolve-artifacts.outputs.artifact_paths }}
+          if-no-files-found: error
