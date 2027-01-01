@@ -103,14 +103,14 @@ jobs:
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     steps:
       - name: Checkout PROJECT repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ inputs.ref || github.ref }}
           path: external
           fetch-depth: 1
 
       - name: Save selected workflow YAML
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.sha }}
           path: _workflow_src
@@ -291,7 +291,7 @@ jobs:
           $delimiter | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Upload Artifacts (${{ matrix.arch }})
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: libphonenumber-linux-${{ matrix.arch }}-Release
           path: ${{ steps.resolve-artifacts.outputs.artifact_paths }}

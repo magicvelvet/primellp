@@ -78,7 +78,7 @@ jobs:
       tag_variant: ${{ steps.check-tag.outputs.tag_variant }}
     steps:
       - name: Checkout repository for tag and variant lookup
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
@@ -186,14 +186,14 @@ jobs:
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     steps:
       - name: Checkout PROJECT repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.ref }}
           path: external
           fetch-depth: 1
 
       - name: Save selected workflow YAML
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.sha }}
           path: _workflow_src
@@ -346,7 +346,7 @@ jobs:
           $delimiter | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Upload Artifacts (${{ matrix.arch }})
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: libphonenumber-win-${{ matrix.arch }}-Release
           path: ${{ steps.resolve-artifacts.outputs.artifact_paths }}
