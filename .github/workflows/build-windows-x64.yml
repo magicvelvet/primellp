@@ -11,7 +11,7 @@ jobs:
     runs-on: windows-2022
     steps:
       - name: Checkout libphonenumber
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
         with:
           ref: v9.0.46
 
@@ -157,7 +157,7 @@ jobs:
           }
 
       - name: Upload install tree
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: libphonenumber-v9.0.46-windows-x64-static-deps
           path: install/windows-x64/

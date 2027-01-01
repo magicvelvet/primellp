@@ -97,13 +97,13 @@ jobs:
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ inputs.ref || github.ref }}
           fetch-depth: 1
 
       - name: Checkout libphonenumber
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
         with:
           repository: google/libphonenumber
           ref: ${{ inputs.libphonenumber_ref }}
@@ -112,7 +112,7 @@ jobs:
 
       - name: Set Up QEMU for Cross-Architecture Containers (${{ matrix.arch }})
         if: matrix.arch == 'aarch64'
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@v4
 
       - name: Build Static Dependencies & Shared libphonenumber.so (${{ matrix.arch }})
         shell: bash
@@ -396,7 +396,7 @@ jobs:
           INNER_SCRIPT
 
       - name: Upload Artifacts (${{ matrix.arch }})
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: libphonenumber-linux-${{ inputs.manylinux_image }}-${{ matrix.arch }}-${{ inputs.configurations }}
           path: install-linux-${{ matrix.arch }}-*/
